@@ -76,6 +76,12 @@ func (r *TLSReconciler) Name() string { return tlsReconcilerName }
 const (
 	CaCertKey                     = "ca.crt"
 	SimultaneousCertGenerationCap = 8
+
+	// CertRenewalAnnotation is set on generated certificate secrets whenever an
+	// existing certificate is renewed (as opposed to created). Its value is
+	// folded into the node pool config hashes so that a renewal changes the pod
+	// templates and the rolling-restart machinery reloads the certificates.
+	CertRenewalAnnotation = "opensearch.org/cert-renewal"
 )
 
 func (r *TLSReconciler) Reconcile() (ctrl.Result, error) {
@@ -103,12 +109,40 @@ func (r *TLSReconciler) Reconcile() (ctrl.Result, error) {
 		r.reconcilerContext.AddConfig("plugins.security.ssl.http.enabled", "false")
 	}
 
-	if helpers.IsSecurityPluginEnabled(r.instance) {
+	// The hot reload setting is global, so enable it once if any TLS interface
+	// wants it. With hot reload active nodes pick up renewed certificates from
+	// the mounted secrets without a restart.
+	if r.certificatesHotReloadEnabled() {
+		r.reconcilerContext.AddConfig("plugins.security.ssl.certificates_hot_reload.enabled", "true")
+	}
+
+	// The admin certificate is only used by securityadmin, which requires TLS
+	// on the port it connects to (see CanRunSecurityAdmin).
+	if helpers.CanRunSecurityAdmin(r.instance) {
 		res, err := r.handleAdminCertificate()
 		return lo.FromPtrOr(res, ctrl.Result{}), err
 	}
 
 	return ctrl.Result{}, nil
+}
+
+func (r *TLSReconciler) transportHotReloadEnabled() bool {
+	tlsConfig := r.instance.Spec.Security.Tls
+	return r.isTransportTlsEnabled(tlsConfig) &&
+		helpers.HotReloadEnabled(r.instance, tlsConfig.Transport.EnableHotReload)
+}
+
+func (r *TLSReconciler) httpHotReloadEnabled() bool {
+	tlsConfig := r.instance.Spec.Security.Tls
+	return r.isHttpTlsEnabled(tlsConfig) &&
+		helpers.HotReloadEnabled(r.instance, tlsConfig.Http.EnableHotReload)
+}
+
+// certificatesHotReloadEnabled is true when OpenSearch will reload any renewed
+// TLS material in place. The plugin setting is global, so a restart marker is
+// unnecessary if either interface enabled hot reload.
+func (r *TLSReconciler) certificatesHotReloadEnabled() bool {
+	return r.transportHotReloadEnabled() || r.httpHotReloadEnabled()
 }
 
 // isTransportTlsEnabled determines if transport TLS should be enabled.
@@ -167,50 +201,56 @@ func (r *TLSReconciler) handleAdminCertificate() (*ctrl.Result, error) {
 
 	var res *ctrl.Result
 	var certDN string
-	var shouldGenerate bool
 
-	if r.instance.Spec.Security.Config != nil && r.instance.Spec.Security.Config.AdminSecret.Name != "" {
-		shouldGenerate = false
-	} else {
-		shouldGenerate = true
-	}
+	shouldGenerate := r.instance.Spec.Security.Config == nil || r.instance.Spec.Security.Config.AdminSecret.Name == ""
 
-	if helpers.SecurityChangeVersion(r.instance) {
-		tlsConfig := r.instance.Spec.Security.Tls.Http
-		if shouldGenerate {
-			ca, err := r.getReferencedCaCertOrDefault(r.adminCAConfig())
-			if err != nil {
-				return nil, err
-			}
-
-			res, err = r.createAdminSecret(ca)
-			if err != nil {
-				return nil, err
-			}
-			certDN = fmt.Sprintf("CN=admin,OU=%s", clusterName)
-		} else {
-			certDN = strings.Join(tlsConfig.AdminDn, "\",\"")
+	if shouldGenerate {
+		ca, err := r.getReferencedCaCertOrDefault(r.adminCAConfig())
+		if err != nil {
+			return nil, err
 		}
-	} else {
-		tlsConfig := r.instance.Spec.Security.Tls.Transport
-		if shouldGenerate {
-			ca, err := r.getReferencedCaCertOrDefault(r.adminCAConfig())
-			if err != nil {
-				return nil, err
-			}
 
-			res, err = r.createAdminSecret(ca)
-			if err != nil {
-				return nil, err
-			}
-			certDN = fmt.Sprintf("CN=admin,OU=%s", clusterName)
-		} else {
-			certDN = strings.Join(tlsConfig.AdminDn, "\",\"") //nolint:staticcheck
+		res, err = r.createAdminSecret(ca)
+		if err != nil {
+			return nil, err
 		}
+		certDN = fmt.Sprintf("CN=admin,OU=%s", clusterName)
+	} else {
+		adminDn := r.configuredAdminDn()
+		if len(adminDn) == 0 {
+			// Do not render plugins.security.authcz.admin_dn: [""] ΓÇö that makes
+			// securityadmin.sh fail with "is not an admin user". Leave the key
+			// unset so additionalConfig can still supply it.
+			r.logger.Error(nil, "An admin cert secret is configured but no adminDn is set; securityadmin.sh will not be able to authenticate. Set security.tls.http.adminDn to the DN of the admin certificate.")
+			return res, nil
+		}
+		certDN = strings.Join(adminDn, "\",\"")
 	}
 
 	r.reconcilerContext.AddConfig("plugins.security.authcz.admin_dn", fmt.Sprintf("[\"%s\"]", certDN))
 	return res, nil
+}
+
+// configuredAdminDn returns the admin DNs configured in the spec.
+// OpenSearch >= 2.0.0 reads security.tls.http.adminDn; the deprecated
+// security.tls.transport.adminDn is honored as a fallback so clusters created
+// before the field moved (operator <= 2.x) keep working after an upgrade.
+func (r *TLSReconciler) configuredAdminDn() []string {
+	tlsConfig := r.instance.Spec.Security.Tls
+	if helpers.SecurityChangeVersion(r.instance) {
+		if tlsConfig.Http != nil && len(tlsConfig.Http.AdminDn) > 0 {
+			return tlsConfig.Http.AdminDn
+		}
+		if tlsConfig.Transport != nil && len(tlsConfig.Transport.AdminDn) > 0 { //nolint:staticcheck
+			r.logger.Info("security.tls.http.adminDn is not set, falling back to the deprecated security.tls.transport.adminDn")
+			return tlsConfig.Transport.AdminDn //nolint:staticcheck
+		}
+		return nil
+	}
+	if tlsConfig.Transport != nil {
+		return tlsConfig.Transport.AdminDn //nolint:staticcheck
+	}
+	return nil
 }
 
 func (r *TLSReconciler) adminCAConfig() corev1.LocalObjectReference {
@@ -347,7 +387,11 @@ func (r *TLSReconciler) handleTransportGenerate() error {
 			return err
 		}
 		if newCertData != nil {
+			renewed := nodeSecret.Data[corev1.TLSCertKey] != nil
 			nodeSecret.Data = newCertData.SecretData(ca)
+			if renewed {
+				setCertRenewalAnnotation(&nodeSecret, certRenewalMarker(newCertData.CertData()))
+			}
 		}
 
 	} else {
@@ -366,6 +410,7 @@ func (r *TLSReconciler) handleTransportGenerate() error {
 		eg.SetLimit(min(SimultaneousCertGenerationCap, runtime.GOMAXPROCS(0)))
 
 		secretMutex := sync.Mutex{}
+		renewalMarker := ""
 
 		// Generate node cert and put it into secret
 		for _, nodePool := range r.instance.Spec.NodePools {
@@ -414,6 +459,14 @@ func (r *TLSReconciler) handleTransportGenerate() error {
 						secretMutex.Lock()
 						nodeSecret.Data[certName] = newCertData.CertData()
 						nodeSecret.Data[keyName] = newCertData.KeyData()
+						// certData != nil means an existing certificate was renewed
+						// (as opposed to created for a new node), which the running
+						// pods only pick up after a restart
+						if certData != nil {
+							if marker := certRenewalMarker(newCertData.CertData()); marker > renewalMarker {
+								renewalMarker = marker
+							}
+						}
 						secretMutex.Unlock()
 					}
 					return nil
@@ -426,12 +479,22 @@ func (r *TLSReconciler) handleTransportGenerate() error {
 			r.logger.Error(err, "Not all required certificates could be created")
 			return err
 		}
+
+		if renewalMarker != "" {
+			setCertRenewalAnnotation(&nodeSecret, renewalMarker)
+		}
 	}
 
 	_, err = r.client.CreateSecret(&nodeSecret)
 	if err != nil {
 		r.logger.Error(err, "Failed to store node certificate(s) in secret", "interface", "transport")
 		return err
+	}
+
+	// With hot reload active nodes reload renewed certificates in place; the
+	// restart marker is only needed as a fallback when it is off.
+	if marker := nodeSecret.Annotations[CertRenewalAnnotation]; marker != "" && !r.certificatesHotReloadEnabled() {
+		r.reconcilerContext.CertHashData = append(r.reconcilerContext.CertHashData, "transport-certs:"+marker)
 	}
 
 	// Tell cluster controller to mount secrets
@@ -503,7 +566,7 @@ func (r *TLSReconciler) generateNewCertIfNeeded(
 ) (tls.Cert, error) {
 	clusterName := r.instance.Name
 
-	if existingCertData != nil && !r.certShouldBeRenewed(cd, existingCertData) {
+	if existingCertData != nil && !r.certShouldBeRenewed(ca, cd, existingCertData) {
 		return nil, nil
 	}
 
@@ -528,7 +591,7 @@ func (r *TLSReconciler) generateNewCertIfNeeded(
 	return nodeCert, nil
 }
 
-func (r *TLSReconciler) certShouldBeRenewed(cd certDescription, existingCertData []byte) bool {
+func (r *TLSReconciler) certShouldBeRenewed(ca tls.Cert, cd certDescription, existingCertData []byte) bool {
 	namespace := r.instance.Namespace
 	clusterName := r.instance.Name
 
@@ -542,17 +605,46 @@ func (r *TLSReconciler) certShouldBeRenewed(cd certDescription, existingCertData
 		panic("unrecognized certDescription.certContext value")
 	}
 
-	daysRemaining, err := getDaysRemainingFromCertificate(existingCertData)
-	if err != nil {
-		r.logger.Error(err, "Failed to parse certificate for expiry date - not renewing", "interface",
+	reason, daysRemaining, parsed := certRenewalReason(existingCertData, ca, renewBeforeExpirationDays)
+	if parsed {
+		helpers.TlsCertificateDaysRemaining.WithLabelValues(namespace,
+			clusterName, string(cd.certContext), cd.loggingName).Set(float64(daysRemaining))
+	}
+	if reason != "" {
+		r.logger.Info("Renewing certificate", "reason", reason, "interface",
 			cd.certContext, "node", cd.loggingName)
-		return false
+		return true
+	}
+	return false
+}
+
+// certRenewalReason says why a generated certificate must be replaced, or
+// returns "" to keep it. parsed is false when the certificate is unreadable.
+func certRenewalReason(certData []byte, ca tls.Cert, renewBeforeExpirationDays int) (reason string, daysRemaining int, parsed bool) {
+	daysRemaining, lifetimeDays, err := getCertificateDays(certData)
+	if err != nil {
+		return fmt.Sprintf("failed to parse certificate for expiry date: %v", err), daysRemaining, false
 	}
 
-	helpers.TlsCertificateDaysRemaining.WithLabelValues(namespace,
-		clusterName, string(cd.certContext), cd.loggingName).Set(float64(daysRemaining))
+	// An expired certificate is unusable and can only cause an outage, so always
+	// replace it, even if rotation is disabled.
+	if daysRemaining <= 0 {
+		return "certificate is expired", daysRemaining, true
+	}
 
-	return (renewBeforeExpirationDays > 0 && daysRemaining < renewBeforeExpirationDays)
+	// A replaced CA (even with the same subject) leaves the certificate
+	// unverifiable for new pods and truststores, so renew against the current CA
+	if !certSignedByCA(certData, ca) {
+		return "certificate is not signed by the current CA", daysRemaining, true
+	}
+
+	// Cap the window at half the certificate's lifetime: a certificate shorter
+	// than the window would otherwise be reissued on every reconcile
+	window := min(renewBeforeExpirationDays, lifetimeDays/2)
+	if window > 0 && daysRemaining < window {
+		return "certificate is inside the rotation window", daysRemaining, true
+	}
+	return "", daysRemaining, true
 }
 
 func (r *TLSReconciler) handleTransportExistingCerts() error {
@@ -601,11 +693,6 @@ func (r *TLSReconciler) handleTransportExistingCerts() error {
 			r.reconcilerContext.AddConfig("plugins.security.ssl.transport.pemtrustedcas_filepath", fmt.Sprintf("tls-transport-ca/%s", CaCertKey))
 		}
 		r.reconcilerContext.AddConfig("plugins.security.ssl.transport.enforce_hostname_verification", "false")
-
-		// Enable hot reload if configured and version supports it
-		if tlsConfig.EnableHotReload && helpers.SupportsHotReload(r.instance) {
-			r.reconcilerContext.AddConfig("plugins.security.ssl.certificates_hot_reload.enabled", "true")
-		}
 	}
 	dnList := strings.Join(tlsConfig.NodesDn, "\",\"")
 	r.reconcilerContext.AddConfig("plugins.security.nodes_dn", fmt.Sprintf("[\"%s\"]", dnList))
@@ -671,7 +758,11 @@ func (r *TLSReconciler) handleHttp() error {
 			return err
 		}
 		if nodeCert != nil {
+			renewed := nodeSecret.Data[corev1.TLSCertKey] != nil
 			nodeSecret.Data = nodeCert.SecretData(ca)
+			if renewed {
+				setCertRenewalAnnotation(&nodeSecret, certRenewalMarker(nodeCert.CertData()))
+			}
 		}
 
 		_, err = r.client.CreateSecret(&nodeSecret)
@@ -679,6 +770,12 @@ func (r *TLSReconciler) handleHttp() error {
 			r.logger.Error(err, "Failed to store node certificate in secret", "interface", "http")
 			//		r.recorder.Event(r.instance, "Warning", "Security", "Failed to store node http certificate in secret")
 			return err
+		}
+
+		// With hot reload active nodes reload renewed certificates in place; the
+		// restart marker is only needed as a fallback when it is off.
+		if marker := nodeSecret.Annotations[CertRenewalAnnotation]; marker != "" && !r.certificatesHotReloadEnabled() {
+			r.reconcilerContext.CertHashData = append(r.reconcilerContext.CertHashData, "http-certs:"+marker)
 		}
 
 		// Tell cluster controller to mount secrets
@@ -729,10 +826,6 @@ func (r *TLSReconciler) handleHttp() error {
 		r.reconcilerContext.AddConfig("plugins.security.ssl.http.pemtrustedcas_filepath", fmt.Sprintf("tls-http-ca/%s", CaCertKey))
 	}
 
-	// Enable hot reload if configured and version supports it
-	if tlsConfig.EnableHotReload && helpers.SupportsHotReload(r.instance) {
-		r.reconcilerContext.AddConfig("plugins.security.ssl.certificates_hot_reload.enabled", "true")
-	}
 	return nil
 }
 
@@ -779,17 +872,60 @@ func (r *TLSReconciler) DeleteResources() (ctrl.Result, error) {
 	return result.Result, result.Err
 }
 
-func getDaysRemainingFromCertificate(data []byte) (int, error) {
+// certSignedByCA reports whether the certificate's signature verifies against
+// the given CA. If either certificate cannot be parsed no determination can be
+// made, so it returns true to avoid renewing on every reconcile.
+func certSignedByCA(certData []byte, ca tls.Cert) bool {
+	certBlock, _ := pem.Decode(certData)
+	if certBlock == nil {
+		return true
+	}
+	cert, err := x509.ParseCertificate(certBlock.Bytes)
+	if err != nil {
+		return true
+	}
+	caBlock, _ := pem.Decode(ca.CertData())
+	if caBlock == nil {
+		return true
+	}
+	caCert, err := x509.ParseCertificate(caBlock.Bytes)
+	if err != nil {
+		return true
+	}
+	return caCert.CheckSignature(cert.SignatureAlgorithm, cert.RawTBSCertificate, cert.Signature) == nil
+}
+
+// certRenewalMarker returns a stable identifier for a renewed certificate,
+// preferring its expiry timestamp for readability when inspecting the secret.
+func certRenewalMarker(certData []byte) string {
+	if der, _ := pem.Decode(certData); der != nil {
+		if cert, err := x509.ParseCertificate(der.Bytes); err == nil {
+			return cert.NotAfter.UTC().Format(time.RFC3339)
+		}
+	}
+	return generateHash(certData)
+}
+
+func setCertRenewalAnnotation(secret *corev1.Secret, marker string) {
+	if secret.Annotations == nil {
+		secret.Annotations = map[string]string{}
+	}
+	secret.Annotations[CertRenewalAnnotation] = marker
+}
+
+// getCertificateDays returns the days a certificate has left and its total validity in days
+func getCertificateDays(data []byte) (remaining int, lifetime int, err error) {
 	der, _ := pem.Decode(data)
 	if der == nil {
-		return -1, fmt.Errorf("failed to decode valid PEM from provided certificate data")
+		return -1, 0, fmt.Errorf("failed to decode valid PEM from provided certificate data")
 	}
 	cert, err := x509.ParseCertificate(der.Bytes)
 	if err != nil {
-		return -1, err
+		return -1, 0, err
 	}
-	daysRemaining := int(time.Until(cert.NotAfter).Hours() / 24)
-	return daysRemaining, nil
+	remaining = int(time.Until(cert.NotAfter).Hours() / 24)
+	lifetime = int(cert.NotAfter.Sub(cert.NotBefore).Hours() / 24)
+	return remaining, lifetime, nil
 }
 
 func (r *TLSReconciler) resolveTransportCertDuration() time.Duration {

@@ -1271,6 +1271,8 @@ spec:
                     type: array
                 type: object
               confMgmt:
+                default:
+                  smartScaler: true
                 description: ConfMgmt defines which additional services will be deployed
                 properties:
                   VerUpdate:
@@ -3262,6 +3264,72 @@ spec:
                     type: object
                   priorityClassName:
                     type: string
+                  probes:
+                    description: Timings of the Dashboards probes. Fields left unset
+                      keep the operator defaults.
+                    properties:
+                      liveness:
+                        properties:
+                          failureThreshold:
+                            format: int32
+                            type: integer
+                          initialDelaySeconds:
+                            format: int32
+                            type: integer
+                          periodSeconds:
+                            format: int32
+                            type: integer
+                          successThreshold:
+                            format: int32
+                            type: integer
+                          timeoutSeconds:
+                            format: int32
+                            type: integer
+                        type: object
+                      readiness:
+                        properties:
+                          failureThreshold:
+                            format: int32
+                            type: integer
+                          initialDelaySeconds:
+                            format: int32
+                            type: integer
+                          periodSeconds:
+                            format: int32
+                            type: integer
+                          successThreshold:
+                            format: int32
+                            type: integer
+                          timeoutSeconds:
+                            format: int32
+                            type: integer
+                        type: object
+                      startup:
+                        properties:
+                          failureThreshold:
+                            format: int32
+                            type: integer
+                          initialDelaySeconds:
+                            format: int32
+                            type: integer
+                          periodSeconds:
+                            format: int32
+                            type: integer
+                          successThreshold:
+                            format: int32
+                            type: integer
+                          timeoutSeconds:
+                            format: int32
+                            type: integer
+                        type: object
+                    type: object
+                    x-kubernetes-validations:
+                    - message: startup.successThreshold must be 1
+                      rule: '!has(self.startup) || !has(self.startup.successThreshold)
+                        || self.startup.successThreshold == 1'
+                    - message: liveness.successThreshold must be 1
+                      rule: '!has(self.liveness) || !has(self.liveness.successThreshold)
+                        || self.liveness.successThreshold == 1'
                   replicas:
                     default: 1
                     format: int32
@@ -3566,19 +3634,32 @@ spec:
                         description: Enable HTTPS for Dashboards
                         type: boolean
                       enableHotReload:
-                        description: Enable hot reloading of TLS certificates. When
-                          enabled, certificates are mounted as directories instead
-                          of using subPath, allowing Kubernetes to update certificate
-                          files when secrets are updated.
+                        description: Enable hot reloading of OpenSearch node TLS certificates
+                          so nodes pick up renewed certificates without a restart.
+                          Requires OpenSearch >= 2.19.1. Defaults to true on OpenSearch
+                          3.x and above. Not used for Dashboards TLS.
                         type: boolean
                       generate:
                         description: Generate certificate, if false secret must be
                           provided
                         type: boolean
+                      rotateDaysBeforeExpiry:
+                        default: 30
+                        description: |-
+                          Automatically rotate the generated certificate this many days before it expires, set to -1 to disable.
+                          Only applies to operator-generated certificates. Expired or unparseable certificates are
+                          always regenerated regardless of this setting.
+                        type: integer
                       secret:
-                        description: Optional, name of a TLS secret that contains
+                        description: 'Optional, name of a TLS secret that contains
                           ca.crt, tls.key and tls.crt data. If ca.crt is in a different
-                          secret provide it via the caSecret field
+                          secret provide it via the caSecret field. For OpenSearch
+                          node certificates, tls.key must be an unencrypted PKCS#8
+                          PEM private key ("BEGIN PRIVATE KEY"); the OpenSearch security
+                          plugin cannot load PKCS#1 ("BEGIN RSA PRIVATE KEY") or SEC1
+                          ("BEGIN EC PRIVATE KEY") keys, which is what cert-manager
+                          issues by default unless privateKey.encoding: PKCS8 is set
+                          on the Certificate. Not required for Dashboards TLS.'
                         properties:
                           name:
                             default: ""
@@ -4542,6 +4623,151 @@ spec:
                             type: string
                         type: object
                     type: object
+                  networkPolicy:
+                    description: Opt-in, ingress-only NetworkPolicy for cluster pods.
+                      Default off.
+                    properties:
+                      enable:
+                        description: Enable operator-managed NetworkPolicy for this
+                          cluster. Default false.
+                        type: boolean
+                      extraIngress:
+                        description: Extra ingress peers in addition to the built-in
+                          intra-cluster / Dashboards / operator rules.
+                        items:
+                          description: |-
+                            NetworkPolicyPeer describes a peer to allow traffic to/from. Only certain combinations of
+                            fields are allowed
+                          properties:
+                            ipBlock:
+                              description: |-
+                                ipBlock defines policy on a particular IPBlock. If this field is set then
+                                neither of the other fields can be.
+                              properties:
+                                cidr:
+                                  description: |-
+                                    cidr is a string representing the IPBlock
+                                    Valid examples are "192.168.1.0/24" or "2001:db8::/64"
+                                  type: string
+                                except:
+                                  description: |-
+                                    except is a slice of CIDRs that should not be included within an IPBlock
+                                    Valid examples are "192.168.1.0/24" or "2001:db8::/64"
+                                    Except values will be rejected if they are outside the cidr range
+                                  items:
+                                    type: string
+                                  type: array
+                                  x-kubernetes-list-type: atomic
+                              required:
+                              - cidr
+                              type: object
+                            namespaceSelector:
+                              description: |-
+                                namespaceSelector selects namespaces using cluster-scoped labels. This field follows
+                                standard label selector semantics; if present but empty, it selects all namespaces.
+
+                                If podSelector is also set, then the NetworkPolicyPeer as a whole selects
+                                the pods matching podSelector in the namespaces selected by namespaceSelector.
+                                Otherwise it selects all pods in the namespaces selected by namespaceSelector.
+                              properties:
+                                matchExpressions:
+                                  description: matchExpressions is a list of label
+                                    selector requirements. The requirements are ANDed.
+                                  items:
+                                    description: |-
+                                      A label selector requirement is a selector that contains values, a key, and an operator that
+                                      relates the key and values.
+                                    properties:
+                                      key:
+                                        description: key is the label key that the
+                                          selector applies to.
+                                        type: string
+                                      operator:
+                                        description: |-
+                                          operator represents a key's relationship to a set of values.
+                                          Valid operators are In, NotIn, Exists and DoesNotExist.
+                                        type: string
+                                      values:
+                                        description: |-
+                                          values is an array of string values. If the operator is In or NotIn,
+                                          the values array must be non-empty. If the operator is Exists or DoesNotExist,
+                                          the values array must be empty. This array is replaced during a strategic
+                                          merge patch.
+                                        items:
+                                          type: string
+                                        type: array
+                                        x-kubernetes-list-type: atomic
+                                    required:
+                                    - key
+                                    - operator
+                                    type: object
+                                  type: array
+                                  x-kubernetes-list-type: atomic
+                                matchLabels:
+                                  additionalProperties:
+                                    type: string
+                                  description: |-
+                                    matchLabels is a map of {key,value} pairs. A single {key,value} in the matchLabels
+                                    map is equivalent to an element of matchExpressions, whose key field is "key", the
+                                    operator is "In", and the values array contains only "value". The requirements are ANDed.
+                                  type: object
+                              type: object
+                              x-kubernetes-map-type: atomic
+                            podSelector:
+                              description: |-
+                                podSelector is a label selector which selects pods. This field follows standard label
+                                selector semantics; if present but empty, it selects all pods.
+
+                                If namespaceSelector is also set, then the NetworkPolicyPeer as a whole selects
+                                the pods matching podSelector in the Namespaces selected by NamespaceSelector.
+                                Otherwise it selects the pods matching podSelector in the policy's own namespace.
+                              properties:
+                                matchExpressions:
+                                  description: matchExpressions is a list of label
+                                    selector requirements. The requirements are ANDed.
+                                  items:
+                                    description: |-
+                                      A label selector requirement is a selector that contains values, a key, and an operator that
+                                      relates the key and values.
+                                    properties:
+                                      key:
+                                        description: key is the label key that the
+                                          selector applies to.
+                                        type: string
+                                      operator:
+                                        description: |-
+                                          operator represents a key's relationship to a set of values.
+                                          Valid operators are In, NotIn, Exists and DoesNotExist.
+                                        type: string
+                                      values:
+                                        description: |-
+                                          values is an array of string values. If the operator is In or NotIn,
+                                          the values array must be non-empty. If the operator is Exists or DoesNotExist,
+                                          the values array must be empty. This array is replaced during a strategic
+                                          merge patch.
+                                        items:
+                                          type: string
+                                        type: array
+                                        x-kubernetes-list-type: atomic
+                                    required:
+                                    - key
+                                    - operator
+                                    type: object
+                                  type: array
+                                  x-kubernetes-list-type: atomic
+                                matchLabels:
+                                  additionalProperties:
+                                    type: string
+                                  description: |-
+                                    matchLabels is a map of {key,value} pairs. A single {key,value} in the matchLabels
+                                    map is equivalent to an element of matchExpressions, whose key field is "key", the
+                                    operator is "In", and the values array contains only "value". The requirements are ANDed.
+                                  type: object
+                              type: object
+                              x-kubernetes-map-type: atomic
+                          type: object
+                        type: array
+                    type: object
                   opensearchHome:
                     description: OpenSearch installation directory inside the container.
                       Defaults to /usr/share/opensearch if not set.
@@ -5118,6 +5344,202 @@ spec:
                           If Requests is omitted for a container, it defaults to Limits if that is explicitly specified,
                           otherwise to an implementation-defined value. Requests cannot exceed Limits.
                           More info: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/
+                        type: object
+                    type: object
+                  securityContext:
+                    description: |-
+                      SecurityContext replaces the default security context of the init helper containers.
+                      Note that the chown init container needs to run as root and the sysctl init container
+                      needs to run privileged, so an override must provide equivalent permissions for those
+                      containers to keep working.
+                    properties:
+                      allowPrivilegeEscalation:
+                        description: |-
+                          AllowPrivilegeEscalation controls whether a process can gain more
+                          privileges than its parent process. This bool directly controls if
+                          the no_new_privs flag will be set on the container process.
+                          AllowPrivilegeEscalation is true always when the container is:
+                          1) run as Privileged
+                          2) has CAP_SYS_ADMIN
+                          Note that this field cannot be set when spec.os.name is windows.
+                        type: boolean
+                      appArmorProfile:
+                        description: |-
+                          appArmorProfile is the AppArmor options to use by this container. If set, this profile
+                          overrides the pod's appArmorProfile.
+                          Note that this field cannot be set when spec.os.name is windows.
+                        properties:
+                          localhostProfile:
+                            description: |-
+                              localhostProfile indicates a profile loaded on the node that should be used.
+                              The profile must be preconfigured on the node to work.
+                              Must match the loaded name of the profile.
+                              Must be set if and only if type is "Localhost".
+                            type: string
+                          type:
+                            description: |-
+                              type indicates which kind of AppArmor profile will be applied.
+                              Valid options are:
+                                Localhost - a profile pre-loaded on the node.
+                                RuntimeDefault - the container runtime's default profile.
+                                Unconfined - no AppArmor enforcement.
+                            type: string
+                        required:
+                        - type
+                        type: object
+                      capabilities:
+                        description: |-
+                          The capabilities to add/drop when running containers.
+                          Defaults to the default set of capabilities granted by the container runtime.
+                          Note that this field cannot be set when spec.os.name is windows.
+                        properties:
+                          add:
+                            description: Added capabilities
+                            items:
+                              description: Capability represent POSIX capabilities
+                                type
+                              type: string
+                            type: array
+                            x-kubernetes-list-type: atomic
+                          drop:
+                            description: Removed capabilities
+                            items:
+                              description: Capability represent POSIX capabilities
+                                type
+                              type: string
+                            type: array
+                            x-kubernetes-list-type: atomic
+                        type: object
+                      privileged:
+                        description: |-
+                          Run container in privileged mode.
+                          Processes in privileged containers are essentially equivalent to root on the host.
+                          Defaults to false.
+                          Note that this field cannot be set when spec.os.name is windows.
+                        type: boolean
+                      procMount:
+                        description: |-
+                          procMount denotes the type of proc mount to use for the containers.
+                          The default value is Default which uses the container runtime defaults for
+                          readonly paths and masked paths.
+                          This requires the ProcMountType feature flag to be enabled.
+                          Note that this field cannot be set when spec.os.name is windows.
+                        type: string
+                      readOnlyRootFilesystem:
+                        description: |-
+                          Whether this container has a read-only root filesystem.
+                          Default is false.
+                          Note that this field cannot be set when spec.os.name is windows.
+                        type: boolean
+                      runAsGroup:
+                        description: |-
+                          The GID to run the entrypoint of the container process.
+                          Uses runtime default if unset.
+                          May also be set in PodSecurityContext.  If set in both SecurityContext and
+                          PodSecurityContext, the value specified in SecurityContext takes precedence.
+                          Note that this field cannot be set when spec.os.name is windows.
+                        format: int64
+                        type: integer
+                      runAsNonRoot:
+                        description: |-
+                          Indicates that the container must run as a non-root user.
+                          If true, the Kubelet will validate the image at runtime to ensure that it
+                          does not run as UID 0 (root) and fail to start the container if it does.
+                          If unset or false, no such validation will be performed.
+                          May also be set in PodSecurityContext.  If set in both SecurityContext and
+                          PodSecurityContext, the value specified in SecurityContext takes precedence.
+                        type: boolean
+                      runAsUser:
+                        description: |-
+                          The UID to run the entrypoint of the container process.
+                          Defaults to user specified in image metadata if unspecified.
+                          May also be set in PodSecurityContext.  If set in both SecurityContext and
+                          PodSecurityContext, the value specified in SecurityContext takes precedence.
+                          Note that this field cannot be set when spec.os.name is windows.
+                        format: int64
+                        type: integer
+                      seLinuxOptions:
+                        description: |-
+                          The SELinux context to be applied to the container.
+                          If unspecified, the container runtime will allocate a random SELinux context for each
+                          container.  May also be set in PodSecurityContext.  If set in both SecurityContext and
+                          PodSecurityContext, the value specified in SecurityContext takes precedence.
+                          Note that this field cannot be set when spec.os.name is windows.
+                        properties:
+                          level:
+                            description: Level is SELinux level label that applies
+                              to the container.
+                            type: string
+                          role:
+                            description: Role is a SELinux role label that applies
+                              to the container.
+                            type: string
+                          type:
+                            description: Type is a SELinux type label that applies
+                              to the container.
+                            type: string
+                          user:
+                            description: User is a SELinux user label that applies
+                              to the container.
+                            type: string
+                        type: object
+                      seccompProfile:
+                        description: |-
+                          The seccomp options to use by this container. If seccomp options are
+                          provided at both the pod & container level, the container options
+                          override the pod options.
+                          Note that this field cannot be set when spec.os.name is windows.
+                        properties:
+                          localhostProfile:
+                            description: |-
+                              localhostProfile indicates a profile defined in a file on the node should be used.
+                              The profile must be preconfigured on the node to work.
+                              Must be a descending path, relative to the kubelet's configured seccomp profile location.
+                              Must be set if type is "Localhost". Must NOT be set for any other type.
+                            type: string
+                          type:
+                            description: |-
+                              type indicates which kind of seccomp profile will be applied.
+                              Valid options are:
+
+                              Localhost - a profile defined in a file on the node should be used.
+                              RuntimeDefault - the container runtime default profile should be used.
+                              Unconfined - no profile should be applied.
+                            type: string
+                        required:
+                        - type
+                        type: object
+                      windowsOptions:
+                        description: |-
+                          The Windows specific settings applied to all containers.
+                          If unspecified, the options from the PodSecurityContext will be used.
+                          If set in both SecurityContext and PodSecurityContext, the value specified in SecurityContext takes precedence.
+                          Note that this field cannot be set when spec.os.name is linux.
+                        properties:
+                          gmsaCredentialSpec:
+                            description: |-
+                              GMSACredentialSpec is where the GMSA admission webhook
+                              (https://github.com/kubernetes-sigs/windows-gmsa) inlines the contents of the
+                              GMSA credential spec named by the GMSACredentialSpecName field.
+                            type: string
+                          gmsaCredentialSpecName:
+                            description: GMSACredentialSpecName is the name of the
+                              GMSA credential spec to use.
+                            type: string
+                          hostProcess:
+                            description: |-
+                              HostProcess determines if a container should be run as a 'Host Process' container.
+                              All of a Pod's containers must have the same effective HostProcess value
+                              (it is not allowed to have a mix of HostProcess containers and non-HostProcess containers).
+                              In addition, if HostProcess is true then HostNetwork must also be set to true.
+                            type: boolean
+                          runAsUserName:
+                            description: |-
+                              The UserName in Windows to run the entrypoint of the container process.
+                              Defaults to the user specified in image metadata if unspecified.
+                              May also be set in PodSecurityContext. If set in both SecurityContext and
+                              PodSecurityContext, the value specified in SecurityContext takes precedence.
+                            type: string
                         type: object
                     type: object
                   version:
@@ -6183,6 +6605,30 @@ spec:
                         - name
                         type: object
                       type: array
+                    image:
+                      type: string
+                    imagePullPolicy:
+                      description: PullPolicy describes a policy for if/when to pull
+                        a container image
+                      type: string
+                    imagePullSecrets:
+                      items:
+                        description: |-
+                          LocalObjectReference contains enough information to let you locate the
+                          referenced object inside the same namespace.
+                        properties:
+                          name:
+                            default: ""
+                            description: |-
+                              Name of the referent.
+                              This field is effectively required, but due to backwards compatibility is
+                              allowed to be empty. Instances of this type with an empty value here are
+                              almost certainly wrong.
+                              More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
+                            type: string
+                        type: object
+                        x-kubernetes-map-type: atomic
+                      type: array
                     initContainers:
                       x-kubernetes-preserve-unknown-fields: true
                     jvm:
@@ -6657,7 +7103,10 @@ spec:
                         description: TLS Secret that contains a client certificate
                           (tls.key, tls.crt, ca.crt) with admin rights in the opensearch
                           cluster. Must be set if http certificates are provided by
-                          user and not generated
+                          user and not generated. tls.key must be an unencrypted PKCS#8
+                          PEM private key ("BEGIN PRIVATE KEY"); the OpenSearch security
+                          plugin (and securityadmin.sh) cannot load PKCS#1 or SEC1
+                          keys.
                         properties:
                           name:
                             default: ""
@@ -6821,10 +7270,11 @@ spec:
                               generated certificates (e.g. "8760h", "720h").
                             type: string
                           enableHotReload:
-                            description: Enable hot reloading of TLS certificates.
-                              When enabled, certificates are mounted as directories
-                              instead of using subPath, allowing Kubernetes to update
-                              certificate files when secrets are updated.
+                            description: Enable hot reloading of OpenSearch node TLS
+                              certificates so nodes pick up renewed certificates without
+                              a restart. Requires OpenSearch >= 2.19.1. Defaults to
+                              true on OpenSearch 3.x and above. Not used for Dashboards
+                              TLS.
                             type: boolean
                           enabled:
                             description: |-
@@ -6842,14 +7292,23 @@ spec:
                               secrets with existing certificates must be supplied
                             type: boolean
                           rotateDaysBeforeExpiry:
-                            default: -1
-                            description: Automatically rotate certificates before
-                              they expire, set to -1 to disable
+                            default: 30
+                            description: |-
+                              Automatically rotate certificates this many days before they expire, set to -1 to disable.
+                              Only applies to operator-generated certificates. Expired or unparseable certificates are
+                              always regenerated regardless of this setting.
                             type: integer
                           secret:
-                            description: Optional, name of a TLS secret that contains
+                            description: 'Optional, name of a TLS secret that contains
                               ca.crt, tls.key and tls.crt data. If ca.crt is in a
-                              different secret provide it via the caSecret field
+                              different secret provide it via the caSecret field.
+                              For OpenSearch node certificates, tls.key must be an
+                              unencrypted PKCS#8 PEM private key ("BEGIN PRIVATE KEY");
+                              the OpenSearch security plugin cannot load PKCS#1 ("BEGIN
+                              RSA PRIVATE KEY") or SEC1 ("BEGIN EC PRIVATE KEY") keys,
+                              which is what cert-manager issues by default unless
+                              privateKey.encoding: PKCS8 is set on the Certificate.
+                              Not required for Dashboards TLS.'
                             properties:
                               name:
                                 default: ""
@@ -6895,10 +7354,11 @@ spec:
                               generated certificates (e.g. "8760h", "720h").
                             type: string
                           enableHotReload:
-                            description: Enable hot reloading of TLS certificates.
-                              When enabled, certificates are mounted as directories
-                              instead of using subPath, allowing Kubernetes to update
-                              certificate files when secrets are updated.
+                            description: Enable hot reloading of OpenSearch node TLS
+                              certificates so nodes pick up renewed certificates without
+                              a restart. Requires OpenSearch >= 2.19.1. Defaults to
+                              true on OpenSearch 3.x and above. Not used for Dashboards
+                              TLS.
                             type: boolean
                           enabled:
                             description: |-
@@ -6925,14 +7385,23 @@ spec:
                             description: Configure transport node certificate
                             type: boolean
                           rotateDaysBeforeExpiry:
-                            default: -1
-                            description: Automatically rotate certificates before
-                              they expire, set to -1 to disable
+                            default: 30
+                            description: |-
+                              Automatically rotate certificates this many days before they expire, set to -1 to disable.
+                              Only applies to operator-generated certificates. Expired or unparseable certificates are
+                              always regenerated regardless of this setting.
                             type: integer
                           secret:
-                            description: Optional, name of a TLS secret that contains
+                            description: 'Optional, name of a TLS secret that contains
                               ca.crt, tls.key and tls.crt data. If ca.crt is in a
-                              different secret provide it via the caSecret field
+                              different secret provide it via the caSecret field.
+                              For OpenSearch node certificates, tls.key must be an
+                              unencrypted PKCS#8 PEM private key ("BEGIN PRIVATE KEY");
+                              the OpenSearch security plugin cannot load PKCS#1 ("BEGIN
+                              RSA PRIVATE KEY") or SEC1 ("BEGIN EC PRIVATE KEY") keys,
+                              which is what cert-manager issues by default unless
+                              privateKey.encoding: PKCS8 is set on the Certificate.
+                              Not required for Dashboards TLS.'
                             properties:
                               name:
                                 default: ""

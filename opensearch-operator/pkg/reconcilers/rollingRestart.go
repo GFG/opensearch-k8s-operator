@@ -120,6 +120,7 @@ func (r *RollingRestartReconciler) Reconcile() (ctrl.Result, error) {
 
 		if sts.Status.ReadyReplicas != ptr.Deref(sts.Spec.Replicas, 1) {
 			r.logger.Info("StatefulSet is not ready", "name", sts.Name, "namespace", sts.Namespace, "readyReplicas", sts.Status.ReadyReplicas, "desiredReplicas", ptr.Deref(sts.Spec.Replicas, 1))
+			r.handleUnreadyPods(nodePool, &sts)
 			return ctrl.Result{
 				Requeue:      true,
 				RequeueAfter: 10 * time.Second,
@@ -277,13 +278,11 @@ func (r *RollingRestartReconciler) globalCandidateRollingRestart() (ctrl.Result,
 			r.logger.Error(err, "Failed to count masters")
 			return ctrl.Result{}, err
 		}
-		minRequired := (totalMasters + 1) / 2
 		r.logger.Info("Checking master quorum",
 			"totalMasters", totalMasters,
-			"readyMasters", readyMasters,
-			"minRequired", minRequired)
+			"readyMasters", readyMasters)
 
-		if readyMasters <= minRequired {
+		if !masterQuorumSafe(totalMasters, readyMasters) {
 			r.logger.Info("Master quorum unsafe, looking for non-master candidate")
 			// Try to pick the first non-master candidate instead, if any
 			for _, c := range candidates {
@@ -296,8 +295,10 @@ func (r *RollingRestartReconciler) globalCandidateRollingRestart() (ctrl.Result,
 				}
 			}
 			// If still master and unsafe, requeue and wait
-			if next.isMaster && readyMasters <= minRequired {
+			if next.isMaster {
 				r.logger.Info("No safe non-master candidates, requeuing to wait for quorum")
+				r.recorder.AnnotatedEventf(r.instance, map[string]string{"cluster-name": r.instance.GetName()}, "Warning", "RollingRestart",
+					"Rolling restart is waiting for cluster manager quorum: %d of %d cluster manager nodes are ready, restarting %s now could lose quorum", readyMasters, totalMasters, next.podName)
 				return ctrl.Result{Requeue: true, RequeueAfter: 10 * time.Second}, nil
 			}
 		} else {
@@ -336,6 +337,13 @@ func parseOrdinalFromName(name string) int {
 	return ord
 }
 
+// masterQuorumSafe reports whether one more ready master can be restarted. A strict
+// majority must stay ready, unless every master already is: waiting can't improve on
+// that, and it is the only way to restart a one- or two-master cluster.
+func masterQuorumSafe(total, ready int32) bool {
+	return ready >= total || 2*(ready-1) > total
+}
+
 func (r *RollingRestartReconciler) countMasters() (int32, int32, error) {
 	var total, ready int32
 	for i := range r.instance.Spec.NodePools {
@@ -367,7 +375,7 @@ func (r *RollingRestartReconciler) restartSpecificPod(cand interface{}) (ctrl.Re
 		r.logger.Info("Only 2 data nodes and drain is set, some shards may not drain")
 	}
 
-	ready, message, err := services.CheckClusterStatusForRestart(r.osClient, r.instance.Spec.General.DrainDataNodes)
+	ready, message, err := services.CheckClusterStatusForRestart(r.osClient, r.instance.Spec.General.DrainDataNodes, dataCount)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -377,7 +385,7 @@ func (r *RollingRestartReconciler) restartSpecificPod(cand interface{}) (ctrl.Re
 	}
 
 	r.logger.Info(fmt.Sprintf("Preparing to restart pod %s", c.podName))
-	ready, err = services.PreparePodForDelete(r.osClient, r.logger, c.podName, r.instance.Spec.General.DrainDataNodes, dataCount)
+	ready, _, err = services.PreparePodForDelete(r.osClient, r.logger, c.podName, r.instance.Spec.General.DrainDataNodes, dataCount)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -411,13 +419,40 @@ func (r *RollingRestartReconciler) updateStatus(status string) error {
 
 func (r *RollingRestartReconciler) findStatus() *opensearchv1.ComponentStatus {
 	comp := r.instance.Status.ComponentsStatus
-	_, found := helpers.FindFirstPartial(comp, opensearchv1.ComponentStatus{
+	found, ok := helpers.FindFirstPartial(comp, opensearchv1.ComponentStatus{
 		Component: componentName,
 	}, helpers.GetByComponent)
-	if found {
-		return &comp[0]
+	if ok {
+		return &found
 	}
 	return nil
+}
+
+// handleUnreadyPods tries to unblock rolling restarts stalled by stuck (CrashLoopBackOff/ImagePullBackOff/...) pods and emits Warning events.
+func (r *RollingRestartReconciler) handleUnreadyPods(pool opensearchv1.NodePool, sts *appsv1.StatefulSet) {
+	annotations := map[string]string{"cluster-name": r.instance.GetName()}
+	deletedPod, err := helpers.DeleteStuckPodWithOlderRevision(r.client, sts)
+	if err != nil {
+		r.logger.Error(err, "Could not delete stuck pod with older revision", "pool", pool.Component)
+	} else if deletedPod != "" {
+		r.logger.Info("Deleted stuck pod with older revision", "pod", deletedPod, "pool", pool.Component)
+		r.recorder.AnnotatedEventf(r.instance, annotations, "Warning", "RollingRestart",
+			"Deleted stuck pod '%s' in node pool '%s' to allow the rolling restart to proceed", deletedPod, pool.Component)
+	}
+
+	stuckPods, err := helpers.StuckPods(r.client, sts)
+	if err != nil {
+		r.logger.Error(err, "Could not list stuck pods", "pool", pool.Component)
+		return
+	}
+	for podName, reason := range stuckPods {
+		if podName == deletedPod {
+			continue
+		}
+		r.logger.Info("Rolling restart stalled by stuck pod", "pod", podName, "reason", reason, "pool", pool.Component)
+		r.recorder.AnnotatedEventf(r.instance, annotations, "Warning", "RollingRestart",
+			"Pod '%s' in node pool '%s' is in %s; rolling restart is stalled until the pod becomes ready", podName, pool.Component, reason)
+	}
 }
 
 func (r *RollingRestartReconciler) DeleteResources() (ctrl.Result, error) {

@@ -37,16 +37,21 @@ import (
 
 	opensearchv1 "github.com/opensearch-project/opensearch-k8s-operator/opensearch-operator/api/opensearch.org/v1"
 	opsterv1 "github.com/opensearch-project/opensearch-k8s-operator/opensearch-operator/api/v1"
-	k8s "github.com/opensearch-project/opensearch-k8s-operator/opensearch-operator/pkg/reconcilers/k8s"
+	"github.com/opensearch-project/opensearch-k8s-operator/opensearch-operator/pkg/helpers"
 )
 
 const (
 	// Migration annotations
-	MigratedFromAnnotation             = "opensearch.org/migrated-from"
-	MigrationTimestampAnnotation       = "opensearch.org/migration-timestamp"
-	SourceUIDAnnotation                = "opensearch.org/source-uid"
-	MigrationSyncAnnotation            = "opensearch.org/migration-sync"
-	DeletedByNewResourceAnnotation     = "opensearch.org/deleted-by-new-resource"
+	MigratedFromAnnotation         = "opensearch.org/migrated-from"
+	MigrationTimestampAnnotation   = "opensearch.org/migration-timestamp"
+	SourceUIDAnnotation            = "opensearch.org/source-uid"
+	MigrationSyncAnnotation        = "opensearch.org/migration-sync"
+	DeletedByNewResourceAnnotation = "opensearch.org/deleted-by-new-resource"
+	// MigrationStatusPendingAnnotation marks a migrated twin whose legacy status
+	// has not been written yet (Create ignores the status subresource). It is
+	// removed once the restore lands, so a failed restore is retried on the next
+	// reconcile instead of being lost.
+	MigrationStatusPendingAnnotation   = "opensearch.org/migration-status-pending"
 	CertOwnershipTransferredAnnotation = "opensearch.org/cert-ownership-transferred"
 
 	// Finalizer for migration
@@ -69,6 +74,7 @@ type ClusterMigrationReconciler struct {
 //+kubebuilder:rbac:groups=opensearch.org,resources=opensearchclusters,verbs=get;list;watch;create;update;patch;delete
 //+kubebuilder:rbac:groups=opensearch.org,resources=opensearchclusters/status,verbs=get;update;patch
 //+kubebuilder:rbac:groups=opensearch.org,resources=opensearchclusters/finalizers,verbs=update
+//+kubebuilder:rbac:groups="",resources=persistentvolumeclaims,verbs=get;list;watch;update;patch
 
 func (r *ClusterMigrationReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	logger := log.FromContext(ctx)
@@ -105,8 +111,9 @@ func (r *ClusterMigrationReconciler) Reconcile(ctx context.Context, req ctrl.Req
 					return result, err
 				}
 				// Remove migration finalizer to allow new CR to be deleted
-				newCluster.Finalizers = removeString(newCluster.Finalizers, MigrationFinalizer)
-				if err := r.Update(ctx, newCluster); err != nil {
+				if err := patchMetadata(ctx, r.Client, newCluster, func() {
+					newCluster.Finalizers = removeString(newCluster.Finalizers, MigrationFinalizer)
+				}); err != nil {
 					return ctrl.Result{}, err
 				}
 				return ctrl.Result{}, nil
@@ -117,15 +124,36 @@ func (r *ClusterMigrationReconciler) Reconcile(ctx context.Context, req ctrl.Req
 			return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
 		}
 
-		// Add migration finalizer to new cluster if not present
-		// This ensures we can handle deletion even after main reconciler removes its finalizer
-		if !containsString(newCluster.Finalizers, MigrationFinalizer) {
-			newCluster.Finalizers = append(newCluster.Finalizers, MigrationFinalizer)
-			if err := r.Update(ctx, newCluster); err != nil {
+		// Finish a pending legacy status restore before adding the migration finalizer
+		if newCluster.Annotations[MigrationStatusPendingAnnotation] == "true" {
+			oldForRestore := &opsterv1.OpenSearchCluster{}
+			if getErr := r.Get(ctx, req.NamespacedName, oldForRestore); getErr != nil {
+				if !errors.IsNotFound(getErr) {
+					return ctrl.Result{}, getErr
+				}
+			} else if err := r.restorePendingClusterStatus(ctx, oldForRestore, newCluster); err != nil {
 				return ctrl.Result{}, err
 			}
-			// Requeue to process deletion if needed
-			return ctrl.Result{Requeue: true}, nil
+		}
+
+		// Add migration finalizer to new cluster, but only if there is actually a
+		// legacy twin to migrate/clean up. Otherwise every cluster on a fresh
+		// install (no opensearch.opster.io twin at all) would pick up a
+		// finalizer that nothing will ever remove.
+		if !containsString(newCluster.Finalizers, MigrationFinalizer) {
+			hasTwin, err := genericHasLegacyTwin[opsterv1.OpenSearchCluster, *opsterv1.OpenSearchCluster](ctx, r.Client, req.NamespacedName, newCluster)
+			if err != nil {
+				return ctrl.Result{}, err
+			}
+			if hasTwin {
+				if err := patchMetadata(ctx, r.Client, newCluster, func() {
+					newCluster.Finalizers = append(newCluster.Finalizers, MigrationFinalizer)
+				}); err != nil {
+					return ctrl.Result{}, err
+				}
+				// Requeue to process deletion if needed
+				return ctrl.Result{Requeue: true}, nil
+			}
 		}
 		// If new cluster exists and is not being deleted, continue to check old cluster
 	}
@@ -142,8 +170,14 @@ func (r *ClusterMigrationReconciler) Reconcile(ctx context.Context, req ctrl.Req
 
 		// Add finalizer if not present
 		if !containsString(oldCluster.Finalizers, MigrationFinalizer) {
+			// Patch only metadata.finalizers instead of a full-object Update: a full
+			// Update round-trips oldCluster.Spec through the typed Go struct, which
+			// drops any zero-valued field with `omitempty` (e.g. dashboards.replicas: 0)
+			// and lets the CRD re-default it, making the legacy validating webhook see
+			// a spec change and reject the write (see #1540).
+			patch := client.MergeFrom(oldCluster.DeepCopy())
 			oldCluster.Finalizers = append(oldCluster.Finalizers, MigrationFinalizer)
-			if err := r.Update(ctx, oldCluster); err != nil {
+			if err := r.Patch(ctx, oldCluster, patch); err != nil {
 				return ctrl.Result{}, err
 			}
 		}
@@ -206,6 +240,7 @@ func (r *ClusterMigrationReconciler) createNewFromOld(ctx context.Context, oldCl
 			newCluster.Annotations[k] = v
 		}
 	}
+	newCluster.Annotations[MigrationStatusPendingAnnotation] = "true"
 
 	// Convert spec using JSON marshaling for deep copy
 	specBytes, err := json.Marshal(oldCluster.Spec)
@@ -225,6 +260,9 @@ func (r *ClusterMigrationReconciler) createNewFromOld(ctx context.Context, oldCl
 			if err := r.Get(ctx, client.ObjectKeyFromObject(newCluster), existingCluster); err != nil {
 				return ctrl.Result{}, fmt.Errorf("failed to get existing new cluster: %w", err)
 			}
+			if err := r.restorePendingClusterStatus(ctx, oldCluster, existingCluster); err != nil {
+				return ctrl.Result{}, err
+			}
 			if err := r.transferCertificateSecretOwnership(ctx, oldCluster, existingCluster); err != nil {
 				logger.Error(err, "Failed to transfer certificate secret ownership, will retry")
 				return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
@@ -234,47 +272,14 @@ func (r *ClusterMigrationReconciler) createNewFromOld(ctx context.Context, oldCl
 		return ctrl.Result{}, err
 	}
 
-	// Copy status from old to new cluster (status can only be set after creation)
-	// Use UpdateOpenSearchClusterStatus helper for conflict handling
-	oldStatusBytes, err := json.Marshal(oldCluster.Status)
-	if err != nil {
-		return ctrl.Result{}, fmt.Errorf("failed to marshal old cluster status: %w", err)
-	}
-
-	var newStatus opensearchv1.ClusterStatus
-	if err := json.Unmarshal(oldStatusBytes, &newStatus); err != nil {
-		return ctrl.Result{}, fmt.Errorf("failed to unmarshal to new cluster status: %w", err)
-	}
-
-	// Ensure ComponentsStatus is not nil (required by new CRD validation)
-	if newStatus.ComponentsStatus == nil {
-		newStatus.ComponentsStatus = []opensearchv1.ComponentStatus{}
-	}
-
-	// Copy status from old to new cluster (status can only be set after creation)
-	// For the initial status copy right after creation, use a regular Update since there's no risk of spec conflict
-	// Use retry to handle cases where the resource might not be immediately available (especially in tests)
-	var createdCluster *opensearchv1.OpenSearchCluster
-	if err := retry.OnError(retry.DefaultRetry, func(err error) bool {
-		// Retry on NotFound errors (resource might not be immediately available)
-		return errors.IsNotFound(err)
-	}, func() error {
-		// Get the newly created cluster
-		createdCluster = &opensearchv1.OpenSearchCluster{}
-		if err := r.Get(ctx, client.ObjectKeyFromObject(newCluster), createdCluster); err != nil {
-			return err
-		}
-		// Update status
-		createdCluster.Status = newStatus
-		return r.Update(ctx, createdCluster)
-	}); err != nil {
-		return ctrl.Result{}, fmt.Errorf("failed to update new cluster status: %w", err)
+	if err := r.restorePendingClusterStatus(ctx, oldCluster, newCluster); err != nil {
+		return ctrl.Result{}, err
 	}
 
 	// Transfer certificate secret ownership from old cluster to new cluster
 	// This prevents garbage collection from deleting secrets when the old CR is deleted,
 	// which would cause SSL handshake failures due to CA/cert mismatch between pods
-	if err := r.transferCertificateSecretOwnership(ctx, oldCluster, createdCluster); err != nil {
+	if err := r.transferCertificateSecretOwnership(ctx, oldCluster, newCluster); err != nil {
 		logger.Error(err, "Failed to transfer certificate secret ownership, will retry")
 		// Don't fail the migration, just requeue to retry the transfer
 		return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
@@ -284,14 +289,77 @@ func (r *ClusterMigrationReconciler) createNewFromOld(ctx context.Context, oldCl
 	return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
 }
 
+// restorePendingClusterStatus copies the legacy status onto the migrated cluster
+// while it carries MigrationStatusPendingAnnotation, then drops the annotation.
+// newCluster must carry a current resourceVersion. Any failure leaves the
+// annotation in place and the next reconcile retries.
+func (r *ClusterMigrationReconciler) restorePendingClusterStatus(ctx context.Context, oldCluster *opsterv1.OpenSearchCluster, newCluster *opensearchv1.OpenSearchCluster) error {
+	if newCluster.Annotations[MigrationStatusPendingAnnotation] != "true" {
+		return nil
+	}
+
+	oldStatusBytes, err := json.Marshal(oldCluster.Status)
+	if err != nil {
+		return fmt.Errorf("failed to marshal old cluster status: %w", err)
+	}
+	var status opensearchv1.ClusterStatus
+	if err := json.Unmarshal(oldStatusBytes, &status); err != nil {
+		return fmt.Errorf("failed to unmarshal to new cluster status: %w", err)
+	}
+	// ComponentsStatus is required by the new CRD validation
+	if status.ComponentsStatus == nil {
+		status.ComponentsStatus = []opensearchv1.ComponentStatus{}
+	}
+
+	// The cluster reconciler writes the status of a freshly created cluster right
+	// away, so conflicts are expected here.
+	refetch := false
+	if err := retry.OnError(retry.DefaultRetry, func(err error) bool {
+		return errors.IsConflict(err) || errors.IsNotFound(err)
+	}, func() error {
+		if refetch {
+			if err := r.Get(ctx, client.ObjectKeyFromObject(newCluster), newCluster); err != nil {
+				return err
+			}
+		}
+		refetch = true
+		newCluster.Status = status
+		return r.Status().Update(ctx, newCluster)
+	}); err != nil {
+		return fmt.Errorf("failed to update new cluster status: %w", err)
+	}
+
+	patch := client.MergeFrom(newCluster.DeepCopy())
+	delete(newCluster.Annotations, MigrationStatusPendingAnnotation)
+	if err := r.Patch(ctx, newCluster, patch); err != nil {
+		return fmt.Errorf("failed to clear status-pending annotation: %w", err)
+	}
+	return nil
+}
+
 func (r *ClusterMigrationReconciler) syncOldToNew(ctx context.Context, oldCluster *opsterv1.OpenSearchCluster, newCluster *opensearchv1.OpenSearchCluster) (ctrl.Result, error) {
 	logger := log.FromContext(ctx)
+
+	// Until the legacy status is restored, syncing new to old would wipe it.
+	if err := r.restorePendingClusterStatus(ctx, oldCluster, newCluster); err != nil {
+		return ctrl.Result{}, err
+	}
 
 	// Ensure certificate secrets have correct owner references
 	// This handles cases where migration happened before this fix, or where transfer previously failed
 	if err := r.transferCertificateSecretOwnership(ctx, oldCluster, newCluster); err != nil {
 		logger.Error(err, "Failed to transfer certificate secret ownership during sync, will retry")
 		return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
+	}
+	// Only backfill PVC labels once the new cluster is initialized. Doing this earlier
+	// can make legacy PVCs visible to parallel recovery while the migrated CR is still
+	// settling (e.g. Status.Initialized not yet true), which recreates STS in Parallel
+	// mode and can break a healthy cluster mid-migration.
+	if newCluster.Status.Initialized {
+		if err := r.backfillPVCLegacyLabels(ctx, oldCluster); err != nil {
+			logger.Error(err, "Failed to backfill PVC labels during sync, will retry")
+			return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
+		}
 	}
 	// Only sync status from new back to old
 	// Spec sync is intentionally disabled - the new CR is the source of truth after migration
@@ -349,11 +417,14 @@ func (r *ClusterMigrationReconciler) handleNewClusterDeletion(ctx context.Contex
 	// This allows handleOldClusterDeletion to distinguish between:
 	// 1. Old CR manually deleted before migration (should wait for migration)
 	// 2. Old CR deleted because new CR was deleted (should allow deletion)
+	// Patch only metadata.annotations instead of a full-object Update - see the
+	// comment on the finalizer patch above (#1540).
+	patch := client.MergeFrom(oldCluster.DeepCopy())
 	if oldCluster.Annotations == nil {
 		oldCluster.Annotations = make(map[string]string)
 	}
 	oldCluster.Annotations[DeletedByNewResourceAnnotation] = "true"
-	if err := r.Update(ctx, oldCluster); err != nil {
+	if err := r.Patch(ctx, oldCluster, patch); err != nil {
 		return ctrl.Result{}, err
 	}
 
@@ -380,10 +451,11 @@ func (r *ClusterMigrationReconciler) handleOldClusterDeletion(ctx context.Contex
 				if oldCluster.Annotations != nil && oldCluster.Annotations[DeletedByNewResourceAnnotation] == "true" {
 					// Old cluster deletion was triggered by new cluster deletion - safe to allow
 					logger.Info("Old cluster deletion triggered by new cluster deletion, allowing deletion", "name", oldCluster.Name)
-					// Remove all finalizers (migration finalizer and old finalizers)
+					// Patch only metadata.finalizers
+					patch := client.MergeFrom(oldCluster.DeepCopy())
 					oldCluster.Finalizers = removeString(oldCluster.Finalizers, MigrationFinalizer)
 					oldCluster.Finalizers = removeString(oldCluster.Finalizers, OldClusterFinalizer)
-					if err := r.Update(ctx, oldCluster); err != nil {
+					if err := r.Patch(ctx, oldCluster, patch); err != nil {
 						return ctrl.Result{}, err
 					}
 					return ctrl.Result{}, nil
@@ -398,10 +470,11 @@ func (r *ClusterMigrationReconciler) handleOldClusterDeletion(ctx context.Contex
 
 		// New cluster exists, safe to remove finalizers and allow deletion
 		logger.Info("Removing finalizers from old cluster", "name", oldCluster.Name)
-		// Remove all finalizers (migration finalizer and old finalizers)
+		// Patch only metadata.finalizers
+		patch := client.MergeFrom(oldCluster.DeepCopy())
 		oldCluster.Finalizers = removeString(oldCluster.Finalizers, MigrationFinalizer)
 		oldCluster.Finalizers = removeString(oldCluster.Finalizers, OldClusterFinalizer)
-		if err := r.Update(ctx, oldCluster); err != nil {
+		if err := r.Patch(ctx, oldCluster, patch); err != nil {
 			return ctrl.Result{}, err
 		}
 	}
@@ -642,6 +715,29 @@ func (r *ComponentTemplateMigrationReconciler) SetupWithManager(mgr ctrl.Manager
 		Complete(r)
 }
 
+// genericHasLegacyTwin reports whether the new-group object has a legacy
+// (opensearch.opster.io) twin that the migration finalizer would need to
+// clean up: either the twin still exists, or the object's annotations record
+// that it was created by migrating one (covers the window after the legacy
+// twin has already been deleted).
+func genericHasLegacyTwin[OldType any, OldPtr interface {
+	*OldType
+	client.Object
+}](ctx context.Context, c client.Client, key types.NamespacedName, newResource client.Object) (bool, error) {
+	if annotations := newResource.GetAnnotations(); annotations != nil && annotations[MigratedFromAnnotation] != "" {
+		return true, nil
+	}
+	oldResource := OldPtr(new(OldType))
+	err := c.Get(ctx, key, oldResource)
+	if err == nil {
+		return true, nil
+	}
+	if errors.IsNotFound(err) {
+		return false, nil
+	}
+	return false, err
+}
+
 // Generic migration reconciler using generics
 func reconcileGenericMigration[OldType, NewType any, OldPtr interface {
 	*OldType
@@ -696,15 +792,40 @@ func reconcileGenericMigration[OldType, NewType any, OldPtr interface {
 			return ctrl.Result{}, nil
 		}
 
-		// Add migration finalizer to new resource if not present
-		// This ensures we can handle deletion even after main reconciler removes its finalizer
+		// Finish a pending legacy status restore before adding the migration
+		// finalizer. Returning early for the finalizer while status is still
+		// empty widens the window where the twin's reconciler probes OpenSearch
+		// and parks the object in IGNORED.
+		if newResource.GetAnnotations()[MigrationStatusPendingAnnotation] == "true" {
+			oldForRestore := OldPtr(new(OldType))
+			if getErr := c.Get(ctx, req.NamespacedName, oldForRestore); getErr != nil {
+				if !errors.IsNotFound(getErr) {
+					return ctrl.Result{}, getErr
+				}
+				// Legacy twin is gone; cannot restore. Fall through so finalizer
+				// / cleanup logic can still run.
+			} else {
+				return restoreGenericStatus[OldType, NewType, OldPtr, NewPtr](ctx, c, oldForRestore, newResource)
+			}
+		}
+
+		// Add migration finalizer to new resource, but only if there is actually a
+		// legacy twin to migrate/clean up. Otherwise every object on a fresh
+		// install (no opensearch.opster.io twins at all) would pick up a
+		// finalizer that nothing will ever remove.
 		if !containsString(newResource.GetFinalizers(), MigrationFinalizer) {
-			newResource.SetFinalizers(append(newResource.GetFinalizers(), MigrationFinalizer))
-			if err := c.Update(ctx, newResource); err != nil {
+			hasTwin, err := genericHasLegacyTwin[OldType, OldPtr](ctx, c, req.NamespacedName, newResource)
+			if err != nil {
 				return ctrl.Result{}, err
 			}
-			// Requeue to process deletion if needed
-			return ctrl.Result{Requeue: true}, nil
+			if hasTwin {
+				newResource.SetFinalizers(append(newResource.GetFinalizers(), MigrationFinalizer))
+				if err := c.Update(ctx, newResource); err != nil {
+					return ctrl.Result{}, err
+				}
+				// Requeue to process deletion if needed
+				return ctrl.Result{Requeue: true}, nil
+			}
 		}
 		// If new resource exists and is not being deleted, continue to check old resource
 	}
@@ -723,8 +844,11 @@ func reconcileGenericMigration[OldType, NewType any, OldPtr interface {
 
 		// Add finalizer if not present
 		if !containsString(oldResource.GetFinalizers(), MigrationFinalizer) {
+			// Patch only metadata.finalizers - see the comment on the equivalent
+			// OpenSearchCluster patch above (#1540).
+			patch := client.MergeFrom(oldResource.DeepCopyObject().(OldPtr))
 			oldResource.SetFinalizers(append(oldResource.GetFinalizers(), MigrationFinalizer))
-			if err := c.Update(ctx, oldResource); err != nil {
+			if err := c.Patch(ctx, oldResource, patch); err != nil {
 				return ctrl.Result{}, err
 			}
 		}
@@ -752,6 +876,12 @@ func reconcileGenericMigration[OldType, NewType any, OldPtr interface {
 				return createGenericNewFromOld[OldType, NewType, OldPtr, NewPtr](ctx, c, oldResource, req)
 			}
 			return ctrl.Result{}, err
+		}
+
+		// A previous createGenericNewFromOld got the twin created but its status
+		// restore failed (e.g. cached Get lagging behind Create): finish it now.
+		if newResource.GetAnnotations()[MigrationStatusPendingAnnotation] == "true" {
+			return restoreGenericStatus[OldType, NewType, OldPtr, NewPtr](ctx, c, oldResource, newResource)
 		}
 
 		// Sync old to new
@@ -802,17 +932,14 @@ func createGenericNewFromOld[OldType, NewType any, OldPtr interface {
 	annotations[MigratedFromAnnotation] = "opensearch.opster.io/v1"
 	annotations[MigrationTimestampAnnotation] = time.Now().UTC().Format(time.RFC3339)
 	annotations[SourceUIDAnnotation] = string(oldResource.GetUID())
+	annotations[MigrationStatusPendingAnnotation] = "true"
 	newResource.SetAnnotations(annotations)
 
 	// Clear finalizers on new resource
 	newResource.SetFinalizers(nil)
 
-	// Save the old status before clearing it (we'll set it after creation)
-	// The status was already copied during JSON unmarshal, so get it from newResource
-	// Use reflection to get and save the status value
-	oldStatusValue := getStatusFieldValue(newResource)
-
-	// Clear status temporarily for creation (status can only be set after creation)
+	// Clear status for creation (the status subresource is ignored on Create);
+	// restoreGenericStatus writes it afterwards.
 	clearStatusField(newResource)
 
 	if err := c.Create(ctx, newResource); err != nil {
@@ -823,22 +950,46 @@ func createGenericNewFromOld[OldType, NewType any, OldPtr interface {
 		return ctrl.Result{}, err
 	}
 
-	// Copy status from old to new, but clear ManagedCluster so reconciler can set it to new cluster UID
-	if oldStatusValue != nil {
-		// Use UdateObjectStatus helper method for conflict handling
-		k8sClient := k8s.NewK8sClient(c, ctx)
-		statusToSet := oldStatusValue // Capture for closure
-		if err := k8sClient.UdateObjectStatus(newResource, func(instance client.Object) {
-			// Set the status back
-			setStatusFieldValue(instance, statusToSet)
-			// Clear ManagedCluster so reconciler can set it to new cluster UID
-			clearManagedClusterField(instance)
-		}); err != nil {
-			return ctrl.Result{}, fmt.Errorf("failed to update new resource status: %w", err)
-		}
+	return restoreGenericStatus[OldType, NewType, OldPtr, NewPtr](ctx, c, oldResource, newResource)
+}
+
+// restoreGenericStatus copies the legacy status onto the migrated twin (with
+// ManagedCluster cleared so the reconciler re-binds it to the new cluster UID)
+// and then drops MigrationStatusPendingAnnotation. newResource must carry a
+// current resourceVersion (from Create or Get); no cached re-Get is done, so a
+// cache that lags behind Create cannot turn the restore into a NotFound. Any
+// failure leaves the annotation in place and the next reconcile retries.
+func restoreGenericStatus[OldType, NewType any, OldPtr interface {
+	*OldType
+	client.Object
+}, NewPtr interface {
+	*NewType
+	client.Object
+}](ctx context.Context, c client.Client, oldResource OldPtr, newResource NewPtr) (ctrl.Result, error) {
+	logger := log.FromContext(ctx)
+
+	converted := NewPtr(new(NewType))
+	oldBytes, err := json.Marshal(oldResource)
+	if err != nil {
+		return ctrl.Result{}, fmt.Errorf("failed to marshal old resource: %w", err)
+	}
+	if err := json.Unmarshal(oldBytes, converted); err != nil {
+		return ctrl.Result{}, fmt.Errorf("failed to unmarshal to new resource: %w", err)
+	}
+	setStatusFieldValue(newResource, getStatusFieldValue(converted))
+	clearManagedClusterField(newResource)
+	if err := c.Status().Update(ctx, newResource); err != nil {
+		return ctrl.Result{}, fmt.Errorf("failed to update new resource status: %w", err)
 	}
 
-	logger.Info("Created new API group resource with status", "name", req.Name, "namespace", req.Namespace)
+	annotations := newResource.GetAnnotations()
+	delete(annotations, MigrationStatusPendingAnnotation)
+	newResource.SetAnnotations(annotations)
+	if err := c.Update(ctx, newResource); err != nil {
+		return ctrl.Result{}, fmt.Errorf("failed to clear status-pending annotation: %w", err)
+	}
+
+	logger.Info("Created new API group resource with status", "name", newResource.GetName(), "namespace", newResource.GetNamespace())
 	return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
 }
 
@@ -878,13 +1029,16 @@ func handleGenericNewDeletion[OldType, NewType any, OldPtr interface {
 	// This allows handleGenericDeletion to distinguish between:
 	// 1. Old resource manually deleted before migration (should wait for migration)
 	// 2. Old resource deleted because new resource was deleted (should allow deletion)
+	// Patch only metadata.annotations - see the comment on the equivalent
+	// OpenSearchCluster patch above (#1540).
+	patch := client.MergeFrom(oldResource.DeepCopyObject().(OldPtr))
 	if oldResource.GetAnnotations() == nil {
 		oldResource.SetAnnotations(make(map[string]string))
 	}
 	annotations := oldResource.GetAnnotations()
 	annotations[DeletedByNewResourceAnnotation] = "true"
 	oldResource.SetAnnotations(annotations)
-	if err := c.Update(ctx, oldResource); err != nil {
+	if err := c.Patch(ctx, oldResource, patch); err != nil {
 		return ctrl.Result{}, err
 	}
 
@@ -918,11 +1072,12 @@ func handleGenericDeletion[OldType, NewType any, OldPtr interface {
 				if annotations != nil && annotations[DeletedByNewResourceAnnotation] == "true" {
 					// Old resource deletion was triggered by new resource deletion - safe to allow
 					logger.Info("Old resource deletion triggered by new resource deletion, allowing deletion", "kind", resourceKind, "name", req.Name)
-					// Remove all finalizers (migration finalizer and old finalizers)
+					// Patch only metadata.finalizers
+					patch := client.MergeFrom(oldResource.DeepCopyObject().(OldPtr))
 					finalizers := removeString(oldResource.GetFinalizers(), MigrationFinalizer)
 					finalizers = removeString(finalizers, OldResourceFinalizer)
 					oldResource.SetFinalizers(finalizers)
-					if err := c.Update(ctx, oldResource); err != nil {
+					if err := c.Patch(ctx, oldResource, patch); err != nil {
 						return ctrl.Result{}, err
 					}
 					return ctrl.Result{}, nil
@@ -937,11 +1092,13 @@ func handleGenericDeletion[OldType, NewType any, OldPtr interface {
 
 		// New resource exists, safe to remove finalizers and allow deletion
 		logger.Info("Removing finalizers from old resource", "kind", resourceKind, "name", req.Name)
-		// Remove all finalizers (migration finalizer and old finalizers)
+		// Patch only metadata.finalizers - see the equivalent OpenSearchCluster
+		// finalizer-add comment above (#1540).
+		patch := client.MergeFrom(oldResource.DeepCopyObject().(OldPtr))
 		finalizers := removeString(oldResource.GetFinalizers(), MigrationFinalizer)
 		finalizers = removeString(finalizers, OldResourceFinalizer)
 		oldResource.SetFinalizers(finalizers)
-		if err := c.Update(ctx, oldResource); err != nil {
+		if err := c.Patch(ctx, oldResource, patch); err != nil {
 			return ctrl.Result{}, err
 		}
 	}
@@ -985,7 +1142,7 @@ func isGenericResourceReady(resource client.Object, resourceKind string) bool {
 // getStatusFieldValue uses reflection to get the Status field value from a resource
 func getStatusFieldValue(obj client.Object) interface{} {
 	val := reflect.ValueOf(obj)
-	if val.Kind() == reflect.Ptr {
+	if val.Kind() == reflect.Pointer {
 		val = val.Elem()
 	}
 
@@ -1003,14 +1160,14 @@ func getStatusFieldValue(obj client.Object) interface{} {
 // setStatusFieldValue uses reflection to set the Status field value on a resource
 func setStatusFieldValue(obj client.Object, statusValue interface{}) {
 	val := reflect.ValueOf(obj)
-	if val.Kind() == reflect.Ptr {
+	if val.Kind() == reflect.Pointer {
 		val = val.Elem()
 	}
 
 	statusField := val.FieldByName("Status")
 	if statusField.IsValid() && statusField.CanSet() && statusValue != nil {
 		statusVal := reflect.ValueOf(statusValue)
-		if statusVal.Kind() == reflect.Ptr {
+		if statusVal.Kind() == reflect.Pointer {
 			statusVal = statusVal.Elem()
 		}
 		statusField.Set(statusVal)
@@ -1021,7 +1178,7 @@ func setStatusFieldValue(obj client.Object, statusValue interface{}) {
 // This is needed during migration to reset ManagedCluster so the reconciler can set it to the correct new cluster UID
 func clearStatusField(obj client.Object) {
 	val := reflect.ValueOf(obj)
-	if val.Kind() == reflect.Ptr {
+	if val.Kind() == reflect.Pointer {
 		val = val.Elem()
 	}
 
@@ -1036,7 +1193,7 @@ func clearStatusField(obj client.Object) {
 // This allows other status fields to be preserved while resetting the cluster reference
 func clearManagedClusterField(obj client.Object) {
 	val := reflect.ValueOf(obj)
-	if val.Kind() == reflect.Ptr {
+	if val.Kind() == reflect.Pointer {
 		val = val.Elem()
 	}
 
@@ -1051,6 +1208,45 @@ func clearManagedClusterField(obj client.Object) {
 		// Set ManagedCluster to nil
 		managedClusterField.Set(reflect.Zero(managedClusterField.Type()))
 	}
+}
+
+// backfillPVCLegacyLabels migrates legacy PVC labels from opster.io/* to opensearch.org/*.
+func (r *ClusterMigrationReconciler) backfillPVCLegacyLabels(ctx context.Context, oldCluster *opsterv1.OpenSearchCluster) error {
+	pvcList := &corev1.PersistentVolumeClaimList{}
+	if err := r.List(ctx, pvcList, &client.ListOptions{
+		Namespace: oldCluster.Namespace,
+	}, client.MatchingLabels{
+		helpers.OldClusterLabel: oldCluster.Name,
+	}); err != nil {
+		return fmt.Errorf("failed to list PVCs for label migration: %w", err)
+	}
+
+	for i := range pvcList.Items {
+		pvc := &pvcList.Items[i]
+		original := pvc.DeepCopy()
+		if pvc.Labels == nil {
+			pvc.Labels = map[string]string{}
+		}
+
+		updated := false
+		if pvc.Labels[helpers.ClusterLabel] == "" {
+			pvc.Labels[helpers.ClusterLabel] = oldCluster.Name
+			updated = true
+		}
+		if pvc.Labels[helpers.NodePoolLabel] == "" {
+			if oldNodePool, ok := pvc.Labels[helpers.OldNodePoolLabel]; ok && oldNodePool != "" {
+				pvc.Labels[helpers.NodePoolLabel] = oldNodePool
+				updated = true
+			}
+		}
+
+		if updated {
+			if err := r.Patch(ctx, pvc, client.MergeFrom(original)); err != nil {
+				return fmt.Errorf("failed to patch PVC %s/%s labels: %w", pvc.Namespace, pvc.Name, err)
+			}
+		}
+	}
+	return nil
 }
 
 // transferCertificateSecretOwnership transfers owner references on certificate secrets
@@ -1128,11 +1324,12 @@ func (r *ClusterMigrationReconciler) transferCertificateSecretOwnership(ctx cont
 
 	// Mark ownership transfer as complete on the new cluster to avoid repeated checks
 	// Only update if we actually did some work or if this is the first time checking
-	if newCluster.Annotations == nil {
-		newCluster.Annotations = make(map[string]string)
-	}
-	newCluster.Annotations[CertOwnershipTransferredAnnotation] = "true"
-	if err := r.Update(ctx, newCluster); err != nil {
+	if err := patchMetadata(ctx, r.Client, newCluster, func() {
+		if newCluster.Annotations == nil {
+			newCluster.Annotations = make(map[string]string)
+		}
+		newCluster.Annotations[CertOwnershipTransferredAnnotation] = "true"
+	}); err != nil {
 		// Log but don't fail - the ownership transfer succeeded, annotation is just an optimization
 		logger.V(1).Info("Failed to set cert ownership transferred annotation", "error", err)
 	} else if transferredAny {

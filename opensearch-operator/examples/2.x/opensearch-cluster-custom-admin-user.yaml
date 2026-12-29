@@ -1,6 +1,6 @@
 ## Use this example in case you want to deploy your cluster with an admin user with a custom password instead of the default (admin).
 ---
-apiVersion: opensearch.opster.io/v1
+apiVersion: opensearch.org/v1
 kind: OpenSearchCluster
 metadata:
   name: my-cluster
@@ -147,7 +147,7 @@ stringData:
           reserved: false
           backend_roles:
           - "snapshotrestore"
-        dashboard_server:
+        kibana_server:
           reserved: true
           users:
           - "dashboarduser"

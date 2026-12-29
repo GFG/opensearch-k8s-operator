@@ -196,7 +196,7 @@ _Appears in:_
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
 | `general` _[GeneralConfig](#generalconfig)_ | INSERT ADDITIONAL SPEC FIELDS - desired state of cluster<br />Important: Run "make" to regenerate code after modifying this file |  |  |
-| `confMgmt` _[ConfMgmt](#confmgmt)_ |  |  |  |
+| `confMgmt` _[ConfMgmt](#confmgmt)_ |  | \{ smartScaler:true \} |  |
 | `bootstrap` _[BootstrapConfig](#bootstrapconfig)_ |  |  |  |
 | `dashboards` _[DashboardsConfig](#dashboardsconfig)_ |  |  |  |
 | `security` _[Security](#security)_ |  |  |  |
@@ -362,6 +362,25 @@ _Appears in:_
 | `securityContext` _[SecurityContext](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#securitycontext-v1-core)_ | Set security context for the dashboards pods' container |  |  |
 | `priorityClassName` _string_ |  |  |  |
 | `opensearchDashboardsHome` _string_ | OpenSearch Dashboards installation directory inside the container. Defaults to /usr/share/opensearch-dashboards if not set. |  |  |
+| `probes` _[DashboardsProbesConfig](#dashboardsprobesconfig)_ | Timings of the Dashboards probes. Fields left unset keep the operator defaults. |  |  |
+
+
+#### DashboardsProbesConfig
+
+
+
+
+
+
+
+_Appears in:_
+- [DashboardsConfig](#dashboardsconfig)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `startup` _[ProbeConfig](#probeconfig)_ |  |  |  |
+| `liveness` _[ProbeConfig](#probeconfig)_ |  |  |  |
+| `readiness` _[ProbeConfig](#probeconfig)_ |  |  |  |
 
 
 #### DashboardsServiceSpec
@@ -397,6 +416,7 @@ _Appears in:_
 | --- | --- | --- | --- |
 | `enable` _boolean_ | Enable HTTPS for Dashboards |  |  |
 | `generate` _boolean_ | Generate certificate, if false secret must be provided |  |  |
+| `rotateDaysBeforeExpiry` _integer_ | Automatically rotate the generated certificate this many days before it expires, set to -1 to disable.<br />Only applies to operator-generated certificates. Expired or unparseable certificates are<br />always regenerated regardless of this setting. | 30 |  |
 | `TlsCertificateConfig` _[TlsCertificateConfig](#tlscertificateconfig)_ | TLS certificate configuration |  |  |
 
 
@@ -510,6 +530,7 @@ _Appears in:_
 | `command` _string_ |  |  |  |
 | `additionalVolumes` _[AdditionalVolume](#additionalvolume) array_ | Additional volumes to mount to all pods in the cluster |  |  |
 | `monitoring` _[MonitoringConfig](#monitoringconfig)_ |  |  |  |
+| `networkPolicy` _[NetworkPolicyConfig](#networkpolicyconfig)_ | Opt-in, ingress-only NetworkPolicy for cluster pods. Default off. |  |  |
 | `keystore` _[KeystoreValue](#keystorevalue) array_ | Populate opensearch keystore before startup |  |  |
 | `snapshotRepositories` _[SnapshotRepoConfig](#snapshotrepoconfig) array_ |  |  |  |
 | `podSecurityContext` _[PodSecurityContext](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#podsecuritycontext-v1-core)_ | Set security context for the cluster pods |  |  |
@@ -549,6 +570,7 @@ _Appears in:_
 - [DashboardsConfig](#dashboardsconfig)
 - [GeneralConfig](#generalconfig)
 - [InitHelperConfig](#inithelperconfig)
+- [NodePool](#nodepool)
 
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
@@ -608,6 +630,7 @@ _Appears in:_
 | --- | --- | --- | --- |
 | `resources` _[ResourceRequirements](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#resourcerequirements-v1-core)_ |  |  |  |
 | `version` _string_ |  |  |  |
+| `securityContext` _[SecurityContext](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#securitycontext-v1-core)_ | SecurityContext replaces the default security context of the init helper containers.<br />Note that the chown init container needs to run as root and the sysctl init container<br />needs to run privileged, so an override must provide equivalent permissions for those<br />containers to keep working. |  |  |
 
 
 #### KeystoreValue
@@ -681,6 +704,24 @@ _Appears in:_
 | --- | --- | --- | --- |
 | `serverName` _string_ |  |  |  |
 | `insecureSkipVerify` _boolean_ |  |  |  |
+
+
+#### NetworkPolicyConfig
+
+
+
+NetworkPolicyConfig controls an operator-managed, ingress-only NetworkPolicy
+for OpenSearch cluster pods. Egress is left unrestricted.
+
+
+
+_Appears in:_
+- [GeneralConfig](#generalconfig)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `enable` _boolean_ | Enable operator-managed NetworkPolicy for this cluster. Default false. |  |  |
+| `extraIngress` _[NetworkPolicyPeer](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#networkpolicypeer-v1-networking) array_ | Extra ingress peers in addition to the built-in intra-cluster / Dashboards / operator rules. |  |  |
 
 
 #### NodePool
@@ -1249,6 +1290,7 @@ _Appears in:_
 
 
 _Appears in:_
+- [PersistenceConfig](#persistenceconfig)
 - [PersistenceSource](#persistencesource)
 
 | Field | Description | Default | Validation |
@@ -1290,7 +1332,9 @@ _Appears in:_
 
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
-| `PersistenceSource` _[PersistenceSource](#persistencesource)_ |  |  |  |
+| `pvc` _[PVCSource](#pvcsource)_ |  |  |  |
+| `emptyDir` _[EmptyDirVolumeSource](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#emptydirvolumesource-v1-core)_ |  |  |  |
+| `hostPath` _[HostPathVolumeSource](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#hostpathvolumesource-v1-core)_ |  |  |  |
 
 
 #### PersistenceSource
@@ -1320,6 +1364,7 @@ _Appears in:_
 
 
 _Appears in:_
+- [DashboardsProbesConfig](#dashboardsprobesconfig)
 - [ProbesConfig](#probesconfig)
 
 | Field | Description | Default | Validation |
@@ -1472,7 +1517,7 @@ _Appears in:_
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
 | `securityConfigSecret` _[LocalObjectReference](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#localobjectreference-v1-core)_ | Optional secret that contains the different yml files of the opensearch-security config (config.yml, internal_users.yml, ...).<br />When omitted the operator seeds the cluster with its bundled defaults. |  |  |
-| `adminSecret` _[LocalObjectReference](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#localobjectreference-v1-core)_ | TLS Secret that contains a client certificate (tls.key, tls.crt, ca.crt) with admin rights in the opensearch cluster. Must be set if http certificates are provided by user and not generated |  |  |
+| `adminSecret` _[LocalObjectReference](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#localobjectreference-v1-core)_ | TLS Secret that contains a client certificate (tls.key, tls.crt, ca.crt) with admin rights in the opensearch cluster. Must be set if http certificates are provided by user and not generated. tls.key must be an unencrypted PKCS#8 PEM private key ("BEGIN PRIVATE KEY"); the OpenSearch security plugin (and securityadmin.sh) cannot load PKCS#1 or SEC1 keys. |  |  |
 | `adminCredentialsSecret` _[LocalObjectReference](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#localobjectreference-v1-core)_ | Secret that contains fields username and password to be used by the operator to access the opensearch cluster for node draining. Must be set if custom securityconfig is provided. |  |  |
 | `operatorClientCert` _[LocalObjectReference](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#localobjectreference-v1-core)_ | Optional kubernetes.io/tls secret (tls.crt, tls.key, optional ca.crt) used by the operator's runtime REST client to authenticate to the OpenSearch HTTP API via mTLS instead of basic auth.<br />The certificate's DN must be mapped to a user/role with the necessary privileges in the OpenSearch security configuration (e.g. via plugins.security.authcz.admin_dn or a clientcert auth domain).<br />When set, the operator omits basic-auth credentials from outgoing requests. If ca.crt is present in the secret, it is used to verify the OpenSearch HTTP server certificate; otherwise TLS verification is skipped. |  |  |
 | `operatorClientServerName` _string_ | Optional. Overrides the TLS SNI / ServerName used when verifying the OpenSearch HTTP server certificate.<br />Defaults to the host portion of the cluster URL. |  |  |
@@ -1695,10 +1740,10 @@ _Appears in:_
 
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
-| `secret` _[LocalObjectReference](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#localobjectreference-v1-core)_ | Optional, name of a TLS secret that contains ca.crt, tls.key and tls.crt data. If ca.crt is in a different secret provide it via the caSecret field |  |  |
+| `secret` _[LocalObjectReference](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#localobjectreference-v1-core)_ | Optional, name of a TLS secret that contains ca.crt, tls.key and tls.crt data. If ca.crt is in a different secret provide it via the caSecret field. For OpenSearch node certificates, tls.key must be an unencrypted PKCS#8 PEM private key ("BEGIN PRIVATE KEY"); the OpenSearch security plugin cannot load PKCS#1 ("BEGIN RSA PRIVATE KEY") or SEC1 ("BEGIN EC PRIVATE KEY") keys, which is what cert-manager issues by default unless privateKey.encoding: PKCS8 is set on the Certificate. Not required for Dashboards TLS. |  |  |
 | `caSecret` _[LocalObjectReference](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#localobjectreference-v1-core)_ | Optional, secret that contains the ca certificate as ca.crt. If this and generate=true is set the existing CA cert from that secret is used to generate the node certs. In this case must contain ca.crt and ca.key fields |  |  |
 | `duration` _[Duration](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#duration-v1-meta)_ | Duration controls the validity period of generated certificates (e.g. "8760h", "720h"). | 8760h |  |
-| `enableHotReload` _boolean_ | Enable hot reloading of TLS certificates. When enabled, certificates are mounted as directories instead of using subPath, allowing Kubernetes to update certificate files when secrets are updated. |  |  |
+| `enableHotReload` _boolean_ | Enable hot reloading of OpenSearch node TLS certificates so nodes pick up renewed certificates without a restart. Requires OpenSearch >= 2.19.1. Defaults to true on OpenSearch 3.x and above. Not used for Dashboards TLS. |  |  |
 
 
 #### TlsConfig
@@ -1734,7 +1779,7 @@ _Appears in:_
 | `enabled` _boolean_ | enabled controls if TLS should be enabled for the HTTP layer.<br />If false: TLS is explicitly disabled for HTTP.<br />If not set (default): TLS is enabled if HTTP configuration is provided, or if security.tls is set.<br />If true: TLS is explicitly enabled. HTTP configuration must be provided. |  |  |
 | `generate` _boolean_ | If set to true the operator will generate a CA and certificates for the cluster to use, if false secrets with existing certificates must be supplied |  |  |
 | `customFQDN` _string_ | Custom FQDN to use for the HTTP certificate. If not set, the operator will use the default cluster DNS names. |  |  |
-| `rotateDaysBeforeExpiry` _integer_ | Automatically rotate certificates before they expire, set to -1 to disable | -1 |  |
+| `rotateDaysBeforeExpiry` _integer_ | Automatically rotate certificates this many days before they expire, set to -1 to disable.<br />Only applies to operator-generated certificates. Expired or unparseable certificates are<br />always regenerated regardless of this setting. | 30 |  |
 | `TlsCertificateConfig` _[TlsCertificateConfig](#tlscertificateconfig)_ |  |  |  |
 | `adminDn` _string array_ | DNs of certificates that should have admin access, mainly used for securityconfig updates via securityadmin.sh, only used when existing certificates are provided |  |  |
 
@@ -1755,7 +1800,7 @@ _Appears in:_
 | `enabled` _boolean_ | enabled controls if TLS should be enabled for the transport layer.<br />If false: TLS is explicitly disabled for transport.<br />If not set (default): TLS is enabled if transport configuration is provided, or if security.tls is set.<br />If true: TLS is explicitly enabled. Transport configuration must be provided. |  |  |
 | `generate` _boolean_ | If set to true the operator will generate a CA and certificates for the cluster to use, if false secrets with existing certificates must be supplied |  |  |
 | `perNode` _boolean_ | Configure transport node certificate |  |  |
-| `rotateDaysBeforeExpiry` _integer_ | Automatically rotate certificates before they expire, set to -1 to disable | -1 |  |
+| `rotateDaysBeforeExpiry` _integer_ | Automatically rotate certificates this many days before they expire, set to -1 to disable.<br />Only applies to operator-generated certificates. Expired or unparseable certificates are<br />always regenerated regardless of this setting. | 30 |  |
 | `TlsCertificateConfig` _[TlsCertificateConfig](#tlscertificateconfig)_ |  |  |  |
 | `nodesDn` _string array_ | Allowed Certificate DNs for nodes, only used when existing certificates are provided |  |  |
 | `adminDn` _string array_ | Deprecated: DNs of certificates that should have admin access. This field is deprecated and will be removed in a future version.<br />For OpenSearch 2.0.0+, use security.tls.http.adminDn instead. |  |  |

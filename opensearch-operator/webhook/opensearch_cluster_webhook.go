@@ -18,8 +18,11 @@ package webhook
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"strings"
 
+	version "github.com/hashicorp/go-version"
 	opensearchv1 "github.com/opensearch-project/opensearch-k8s-operator/opensearch-operator/api/opensearch.org/v1"
 	"github.com/opensearch-project/opensearch-k8s-operator/opensearch-operator/pkg/helpers"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -49,7 +52,15 @@ func (v *OpenSearchClusterValidator) ValidateCreate(ctx context.Context, obj run
 	if err := validateNodePoolComponentUniqueness(cluster); err != nil {
 		return nil, err
 	}
-	return v.validateTlsConfig(cluster)
+	warnings, err := validateNodePools(cluster)
+	if err != nil {
+		return nil, err
+	}
+	tlsWarnings, err := v.validateTlsConfig(cluster)
+	if err != nil {
+		return nil, err
+	}
+	return append(warnings, tlsWarnings...), nil
 }
 
 func (v *OpenSearchClusterValidator) ValidateUpdate(ctx context.Context, oldObj, newObj runtime.Object) (admission.Warnings, error) {
@@ -65,12 +76,88 @@ func (v *OpenSearchClusterValidator) ValidateUpdate(ctx context.Context, oldObj,
 		return nil, err
 	}
 
+	// Reject invalid spec.general.version transitions (bad semver, downgrade, more than one
+	// major version jump) before they can be admitted and rendered into the StatefulSet pod
+	// template. This runs regardless of whether a custom image is pinned: the version field
+	// also drives role mapping, security config paths, and settings cleanup elsewhere even when
+	// the image itself is fixed, so it needs to stay valid on its own. It runs before the node
+	// pool checks because those map roles based on the version, so an unparsable version
+	// would otherwise surface as a misleading node pool error.
+	if err := validateVersionTransition(oldCluster, newCluster); err != nil {
+		return nil, err
+	}
+
+	if err := validateSearchRoleUpgrade(oldCluster, newCluster); err != nil {
+		return nil, err
+	}
+
+	warnings, err := validateNodePools(newCluster)
+	if err != nil {
+		return nil, err
+	}
+
 	// Validate storage class changes - storage class is immutable in StatefulSets
 	if err := v.validateStorageClassChanges(oldCluster, newCluster); err != nil {
 		return nil, err
 	}
 
-	return v.validateTlsConfig(newCluster)
+	// Reject version-only changes when a custom image pins the running image (version is ignored).
+	if err := validateCustomImageVersionChange(oldCluster, newCluster); err != nil {
+		return nil, err
+	}
+
+	tlsWarnings, err := v.validateTlsConfig(newCluster)
+	if err != nil {
+		return nil, err
+	}
+	return append(warnings, tlsWarnings...), nil
+}
+
+// validateVersionTransition rejects a spec.general.version change that the upgrade reconciler
+// would refuse (downgrade, more than one major version jump, or invalid semver), so a bad
+// version never lands in the spec in the first place. Before the cluster has finished its
+// initial bring-up, status.Version is not yet a meaningful baseline, so nothing is checked then.
+func validateVersionTransition(oldCluster, newCluster *opensearchv1.OpenSearchCluster) error {
+	// Only guard actual transitions. A cluster whose spec already holds a rejected version
+	// (created before this webhook existed, or while it was disabled) must stay editable for
+	// everything else, otherwise unrelated changes - replica counts, a full manifest re-apply
+	// from GitOps - are blocked too.
+	if oldCluster.Spec.General.Version == newCluster.Spec.General.Version {
+		return nil
+	}
+	if !oldCluster.Status.Initialized || oldCluster.Status.Version == "" {
+		return nil
+	}
+	// Returning to the version that is actually running is always allowed, so a pending bad
+	// change can be rolled back.
+	if oldCluster.Status.Version == newCluster.Spec.General.Version {
+		return nil
+	}
+	err := helpers.ValidateVersionTransition(oldCluster.Status.Version, newCluster.Spec.General.Version)
+	// An unparsable baseline is not something the user can fix by picking a different target, and
+	// blocking on it would wedge the object; leave that case to the reconciler.
+	if err == nil || errors.Is(err, helpers.ErrInvalidExistingVersion) {
+		return nil
+	}
+	return fmt.Errorf("invalid spec.general.version change from %s to %s: %w", oldCluster.Status.Version, newCluster.Spec.General.Version, err)
+}
+
+// validateCustomImageVersionChange rejects bumping spec.general.version while a custom image remains
+// pinned unchanged. In that case ResolveImage ignores version, so an "upgrade" would be a silent no-op.
+func validateCustomImageVersionChange(oldCluster, newCluster *opensearchv1.OpenSearchCluster) error {
+	if !helpers.HasPinnedCustomImage(newCluster) {
+		return nil
+	}
+	if oldCluster.Spec.General.Version == newCluster.Spec.General.Version {
+		return nil
+	}
+	oldImage := helpers.PinnedCustomImage(oldCluster)
+	newImage := helpers.PinnedCustomImage(newCluster)
+	if oldImage == newImage {
+		return fmt.Errorf("cannot change spec.general.version from %s to %s while a custom image is pinned (%s); update imageSpec.image (or remove it) to change the running image, since version is ignored when a custom image is set",
+			oldCluster.Spec.General.Version, newCluster.Spec.General.Version, newImage)
+	}
+	return nil
 }
 
 // validateNodePoolComponentUniqueness ensures no two node pools share the same component name,
@@ -88,6 +175,97 @@ func validateNodePoolComponentUniqueness(cluster *opensearchv1.OpenSearchCluster
 		seen[component] = struct{}{}
 	}
 	return nil
+}
+
+// validateNodePools rejects unknown node pool roles (the StatefulSet builder silently drops
+// anything not on helpers.ValidNodeRoles), clusters with no cluster-manager-eligible node
+// pool that has replicas >= 1 (such a cluster can never form a quorum) and, on OpenSearch
+// 3.x, search and warm role setups that fail at node startup.
+func validateNodePools(cluster *opensearchv1.OpenSearchCluster) (admission.Warnings, error) {
+	managerRole := helpers.ResolveClusterManagerRole(cluster.Spec.General.Version)
+	isV3 := isOpenSearch3OrLater(cluster.Spec.General.Version)
+	hasManager := false
+	var warnings admission.Warnings
+	for i := range cluster.Spec.NodePools {
+		pool := &cluster.Spec.NodePools[i]
+		for _, role := range pool.Roles {
+			if !helpers.ContainsString(helpers.ValidNodeRoles, role) {
+				return nil, fmt.Errorf("node pool '%s' has unknown role '%s' (valid roles: %s)", pool.Component, role, strings.Join(helpers.ValidNodeRoles, ", "))
+			}
+		}
+		if isV3 {
+			warning, err := validateSearchAndWarmRoles(cluster, pool)
+			if err != nil {
+				return nil, err
+			}
+			if warning != "" {
+				warnings = append(warnings, warning)
+			}
+		}
+		if pool.Replicas >= 1 && helpers.ContainsString(helpers.MapClusterRoles(pool.Roles, cluster.Spec.General.Version), managerRole) {
+			hasManager = true
+		}
+	}
+	if !hasManager {
+		return nil, fmt.Errorf("at least one node pool must have the %s role and replicas >= 1", managerRole)
+	}
+	return warnings, nil
+}
+
+// validateSearchAndWarmRoles applies the OpenSearch 3.x node startup rules: 'search' can't be
+// combined with another role, and only a dedicated warm node gets a default file cache size.
+func validateSearchAndWarmRoles(cluster *opensearchv1.OpenSearchCluster, pool *opensearchv1.NodePool) (string, error) {
+	if helpers.ContainsString(pool.Roles, "search") {
+		for _, role := range pool.Roles {
+			if role != "search" {
+				return "", fmt.Errorf("node pool '%s': the 'search' role cannot be combined with other roles on OpenSearch 3.x", pool.Component)
+			}
+		}
+		return fmt.Sprintf("node pool '%s': on OpenSearch 3.x the 'search' role hosts search replicas; for searchable snapshots use the 'warm' role", pool.Component), nil
+	}
+
+	if !helpers.ContainsString(pool.Roles, "warm") {
+		return "", nil
+	}
+	cacheSize, ok := pool.AdditionalConfig[helpers.SearchCacheSizeSetting]
+	if !ok {
+		cacheSize, ok = cluster.Spec.General.AdditionalConfig[helpers.SearchCacheSizeSetting]
+	}
+	if !ok {
+		// Match OpenSearch DiscoveryNode.isDedicatedWarmNode: every role is warm.
+		for _, role := range pool.Roles {
+			if role != "warm" {
+				return "", fmt.Errorf("node pool '%s': a 'warm' node pool with other roles must set %s in its additionalConfig or in general.additionalConfig; see 'Searchable snapshots (warm nodes)' in the user guide", pool.Component, helpers.SearchCacheSizeSetting)
+			}
+		}
+		return "", nil
+	}
+	if err := helpers.ValidateSearchCacheSize(cacheSize); err != nil {
+		return "", fmt.Errorf("node pool '%s': %w", pool.Component, err)
+	}
+	return "", nil
+}
+
+// validateSearchRoleUpgrade rejects moving spec.general.version from 2.x to 3.x while a pool has
+// the 'search' role: on 2.x it serves searchable snapshots, on 3.x it hosts search replicas.
+func validateSearchRoleUpgrade(oldCluster, newCluster *opensearchv1.OpenSearchCluster) error {
+	oldVersion := oldCluster.Spec.General.Version
+	newVersion := newCluster.Spec.General.Version
+	if _, err := version.NewVersion(oldVersion); err != nil || isOpenSearch3OrLater(oldVersion) || !isOpenSearch3OrLater(newVersion) {
+		return nil
+	}
+	for _, pool := range newCluster.Spec.NodePools {
+		if helpers.ContainsString(pool.Roles, "search") {
+			return fmt.Errorf("cannot change spec.general.version from %s to %s while node pool '%s' has the 'search' role: on OpenSearch 3.x it hosts search replicas instead of searchable snapshots; change the pool's role to 'warm' in the same update", oldVersion, newVersion, pool.Component)
+		}
+	}
+	return nil
+}
+
+// isOpenSearch3OrLater is false for an unparsable version; 3.x prereleases count as 3.x.
+func isOpenSearch3OrLater(ver string) bool {
+	v, err := version.NewVersion(ver)
+	return err == nil && v.Segments()[0] >= 3
 }
 
 func (v *OpenSearchClusterValidator) validateStorageClassChanges(oldCluster, newCluster *opensearchv1.OpenSearchCluster) error {
@@ -144,26 +322,28 @@ func (v *OpenSearchClusterValidator) validateTlsConfig(cluster *opensearchv1.Ope
 
 	tlsConfig := cluster.Spec.Security.Tls
 
-	// Validate transport TLS: if enabled=true, transport config must be provided
-	if tlsConfig.Transport != nil && tlsConfig.Transport.Enabled != nil && *tlsConfig.Transport.Enabled {
-		// Transport TLS is explicitly enabled, config is already provided (Transport != nil)
-		// Validation: if enabled=true, we need either Generate=true or existing certs via Secret
+	// Validate transport TLS: enabled defaults to true when the transport block is present
+	// (see helpers.IsTransportTlsEnabled), so use the shared helper rather than the raw pointer.
+	if helpers.IsTransportTlsEnabled(cluster) && tlsConfig.Transport != nil {
+		// Validation: if enabled, we need either Generate=true or existing certs via Secret
 		if !tlsConfig.Transport.Generate && tlsConfig.Transport.Secret.Name == "" {
 			return nil, fmt.Errorf("transport TLS is enabled but neither generate nor secret is provided")
 		}
 	}
 
-	// Validate HTTP TLS: if enabled=true, HTTP config must be provided
-	if tlsConfig.Http != nil && tlsConfig.Http.Enabled != nil && *tlsConfig.Http.Enabled {
-		// HTTP TLS is explicitly enabled, config is already provided (Http != nil)
-		// Validation: if enabled=true, we need either Generate=true or existing certs via Secret
+	// Validate HTTP TLS: enabled defaults to true when the http block is present
+	// (see helpers.IsHttpTlsEnabled), so use the shared helper rather than the raw pointer.
+	if helpers.IsHttpTlsEnabled(cluster) && tlsConfig.Http != nil {
+		// Validation: if enabled, we need either Generate=true or existing certs via Secret
 		if !tlsConfig.Http.Generate && tlsConfig.Http.Secret.Name == "" {
 			return nil, fmt.Errorf("HTTP TLS is enabled but neither generate nor secret is provided")
 		}
 	}
 
 	// Validate admin secret name: if AdminSecret is empty, tls generate should be true.
-	if helpers.IsSecurityPluginEnabled(cluster) {
+	// The admin certificate is only needed when securityadmin is used; with default init
+	// (security plugin enabled but securityadmin unavailable) no admin cert is required.
+	if helpers.CanRunSecurityAdmin(cluster) {
 		if cluster.Spec.Security.Config != nil && cluster.Spec.Security.Config.AdminSecret.Name != "" {
 			return nil, nil
 		} else {

@@ -18,21 +18,27 @@ package controllers
 
 import (
 	"context"
+	"net/http"
+	"sync"
 	"time"
 
 	"github.com/go-logr/logr"
 	"github.com/opensearch-project/opensearch-k8s-operator/opensearch-operator/pkg/builders"
 	"github.com/opensearch-project/opensearch-k8s-operator/opensearch-operator/pkg/helpers"
 	"github.com/opensearch-project/opensearch-k8s-operator/opensearch-operator/pkg/reconcilers"
+	"github.com/opensearch-project/opensearch-k8s-operator/opensearch-operator/pkg/reconcilers/k8s"
+	"github.com/opensearch-project/opensearch-k8s-operator/opensearch-operator/pkg/reconcilers/util"
 	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/client-go/util/retry"
 
+	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -43,12 +49,19 @@ import (
 
 // OpenSearchClusterReconciler reconciles a OpenSearchCluster object
 // Now reconciles opensearch.org/v1 API group (new API) instead of opensearch.opster.io/v1 (old API)
+// Per-request state (cluster instance and logger) is kept off this struct so
+// MaxConcurrentReconciles > 1 cannot leak state between in-flight reconciles.
 type OpenSearchClusterReconciler struct {
 	client.Client
-	Scheme   *runtime.Scheme
-	Recorder record.EventRecorder
-	Instance *opensearchv1.OpenSearchCluster
-	logr.Logger
+	Scheme                           *runtime.Scheme
+	Recorder                         record.EventRecorder
+	SkipClusterRoleBindingManagement bool
+	NodeAttributesClusterRoleName    string
+	// osClientTransport overrides the OpenSearch HTTP transport; only set by tests.
+	osClientTransport http.RoundTripper
+	// failedPasses counts back-to-back passes ending in a reconciler error, per cluster.
+	// In memory only, so an operator restart resets it.
+	failedPasses sync.Map
 }
 
 //+kubebuilder:rbac:groups=opensearch.org,resources=opensearchclusters,verbs=get;list;watch;create;update;patch;delete
@@ -67,7 +80,11 @@ type OpenSearchClusterReconciler struct {
 //+kubebuilder:rbac:groups=core,resources=persistentvolumeclaims,verbs=get;list;watch;create;update;patch;delete
 //+kubebuilder:rbac:groups=batch,resources=jobs,verbs=get;list;watch;create;update;patch;delete
 //+kubebuilder:rbac:groups=policy,resources=poddisruptionbudgets,verbs=get;list;watch;create;update;patch;delete
+//+kubebuilder:rbac:groups=networking.k8s.io,resources=networkpolicies,verbs=get;list;watch;create;update;patch;delete
 //+kubebuilder:rbac:groups=monitoring.coreos.com,resources=servicemonitors,verbs=get;list;watch;create;update;patch;delete
+//+kubebuilder:rbac:groups=core,resources=serviceaccounts,verbs=get;list;watch;create;update;patch;delete
+//+kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=clusterrolebindings,verbs=get;list;watch;create;update;patch;delete
+//+kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=clusterroles,resourceNames=opensearch-node-attributes,verbs=bind
 
 // Reconcile is part of the main kubernetes reconciliation loop which aims to
 // move the current state of the cluster closer to the desired state.
@@ -79,13 +96,13 @@ type OpenSearchClusterReconciler struct {
 // For more details, check Reconcile and its Result here:
 // - https://pkg.go.dev/sigs.k8s.io/controller-runtime@v0.8.3/pkg/reconcile
 func (r *OpenSearchClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
-	r.Logger = log.FromContext(ctx).WithValues("cluster", req.NamespacedName, "apiGroup", "opensearch.org/v1")
-	r.Info("Reconciling OpenSearchCluster (opensearch.org/v1)")
+	logger := log.FromContext(ctx).WithValues("cluster", req.NamespacedName, "apiGroup", "opensearch.org/v1")
+	logger.Info("Reconciling OpenSearchCluster (opensearch.org/v1)")
 	myFinalizerName := "Opensearch"
 
 	// Try to get new API group resource first
-	r.Instance = &opensearchv1.OpenSearchCluster{}
-	err := r.Get(ctx, req.NamespacedName, r.Instance)
+	instance := &opensearchv1.OpenSearchCluster{}
+	err := r.Get(ctx, req.NamespacedName, instance)
 	if err != nil {
 		if errors.IsNotFound(err) {
 			// If new API group resource not found, check if old one exists (for backward compatibility during migration)
@@ -93,7 +110,7 @@ func (r *OpenSearchClusterReconciler) Reconcile(ctx context.Context, req ctrl.Re
 			if err := r.Get(ctx, req.NamespacedName, oldInstance); err == nil {
 				// Old instance exists but new one doesn't - migration controller should handle this
 				// Just requeue to let migration controller create the new one
-				r.Info("Old API group resource exists, waiting for migration", "name", req.Name)
+				logger.Info("Old API group resource exists, waiting for migration", "name", req.Name)
 				return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
 			}
 			return ctrl.Result{}, nil
@@ -102,24 +119,25 @@ func (r *OpenSearchClusterReconciler) Reconcile(ctx context.Context, req ctrl.Re
 	}
 	/// ------ check if CRD has been deleted ------ ///
 	///	if ns deleted, delete the associated resources ///
-	if r.Instance.DeletionTimestamp.IsZero() {
-		if !helpers.ContainsString(r.Instance.GetFinalizers(), myFinalizerName) {
+	if instance.DeletionTimestamp.IsZero() {
+		if !helpers.ContainsString(instance.GetFinalizers(), myFinalizerName) {
 			// Use RetryOnConflict to update finalizer to handle any changes to resource
 			err = retry.RetryOnConflict(retry.DefaultRetry, func() error {
-				if err := r.Get(ctx, req.NamespacedName, r.Instance); err != nil {
+				if err := r.Get(ctx, req.NamespacedName, instance); err != nil {
 					return err
 				}
-				controllerutil.AddFinalizer(r.Instance, myFinalizerName)
-				return r.Update(ctx, r.Instance)
+				return patchMetadata(ctx, r.Client, instance, func() {
+					controllerutil.AddFinalizer(instance, myFinalizerName)
+				})
 			})
 			if err != nil {
 				return ctrl.Result{}, err
 			}
 		}
 	} else {
-		if helpers.ContainsString(r.Instance.GetFinalizers(), myFinalizerName) {
+		if helpers.ContainsString(instance.GetFinalizers(), myFinalizerName) {
 			// our finalizer is present, so lets handle any external dependency
-			if result, err := r.deleteExternalResources(ctx); err != nil {
+			if result, err := r.deleteExternalResources(ctx, instance, logger); err != nil {
 				// if fail to delete the external dependency here, return with error
 				// so that it can be retried
 				return result, err
@@ -127,31 +145,33 @@ func (r *OpenSearchClusterReconciler) Reconcile(ctx context.Context, req ctrl.Re
 
 			// remove our finalizer from the list and update it.
 			err = retry.RetryOnConflict(retry.DefaultRetry, func() error {
-				if err := r.Get(ctx, req.NamespacedName, r.Instance); err != nil {
+				if err := r.Get(ctx, req.NamespacedName, instance); err != nil {
 					return err
 				}
-				controllerutil.RemoveFinalizer(r.Instance, myFinalizerName)
-				return r.Update(ctx, r.Instance)
+				return patchMetadata(ctx, r.Client, instance, func() {
+					controllerutil.RemoveFinalizer(instance, myFinalizerName)
+				})
 			})
 			if err != nil {
 				return ctrl.Result{}, err
 			}
 
-			helpers.DeleteClusterMetrics(req.Namespace, r.Instance.Name)
+			helpers.DeleteClusterMetrics(req.Namespace, instance.Name)
+			r.failedPasses.Delete(req.NamespacedName)
 		}
 		return ctrl.Result{}, nil
 	}
 
 	/// if crd not deleted started phase 1
-	if r.Instance.Status.Phase == "" {
-		r.Instance.Status.Phase = opensearchv1.PhasePending
+	if instance.Status.Phase == "" {
+		instance.Status.Phase = opensearchv1.PhasePending
 	}
 
-	switch r.Instance.Status.Phase {
+	switch instance.Status.Phase {
 	case opensearchv1.PhasePending:
-		return r.reconcilePhasePending(ctx)
+		return r.reconcilePhasePending(ctx, instance, logger)
 	case opensearchv1.PhaseRunning, opensearchv1.PhaseUpgrading:
-		return r.reconcilePhaseRunning(ctx)
+		return r.reconcilePhaseRunning(ctx, instance, logger)
 	default:
 		// NOTHING WILL HAPPEN - DEFAULT
 		return ctrl.Result{Requeue: true, RequeueAfter: 30 * time.Second}, nil
@@ -159,7 +179,7 @@ func (r *OpenSearchClusterReconciler) Reconcile(ctx context.Context, req ctrl.Re
 }
 
 // SetupWithManager sets up the controller with the Manager.
-func (r *OpenSearchClusterReconciler) SetupWithManager(mgr ctrl.Manager) error {
+func (r *OpenSearchClusterReconciler) SetupWithManager(mgr ctrl.Manager, maxConcurrentReconciles int) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&opensearchv1.OpenSearchCluster{}). // Watch new API group
 		Owns(&corev1.Pod{}).
@@ -169,48 +189,55 @@ func (r *OpenSearchClusterReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Owns(&appsv1.Deployment{}).
 		Owns(&appsv1.StatefulSet{}).
 		Owns(&corev1.PersistentVolumeClaim{}).
+		Owns(&networkingv1.NetworkPolicy{}).
+		WithOptions(controller.Options{MaxConcurrentReconciles: maxConcurrentReconciles}).
 		Complete(r)
 }
 
 // delete associated cluster resources //
-func (r *OpenSearchClusterReconciler) deleteExternalResources(ctx context.Context) (ctrl.Result, error) {
-	r.Info("Deleting resources")
+func (r *OpenSearchClusterReconciler) deleteExternalResources(ctx context.Context, instance *opensearchv1.OpenSearchCluster, logger logr.Logger) (ctrl.Result, error) {
+	logger.Info("Deleting resources")
 	// Run through all sub controllers to delete existing objects
-	reconcilerContext := reconcilers.NewReconcilerContext(r.Recorder, r.Instance, r.Instance.Spec.NodePools)
+	reconcilerContext := reconcilers.NewReconcilerContext(r.Recorder, instance, instance.Spec.NodePools)
 
 	tls := reconcilers.NewTLSReconciler(
 		r.Client,
 		ctx,
 		&reconcilerContext,
-		r.Instance,
+		instance,
 	)
 	securityconfig := reconcilers.NewSecurityconfigReconciler(
 		r.Client,
 		ctx,
 		r.Recorder,
 		&reconcilerContext,
-		r.Instance,
+		instance,
 	)
 	config := reconcilers.NewConfigurationReconciler(
 		r.Client,
 		ctx,
 		r.Recorder,
 		&reconcilerContext,
-		r.Instance,
+		instance,
 	)
 	cluster := reconcilers.NewClusterReconciler(
 		r.Client,
 		ctx,
 		r.Recorder,
 		&reconcilerContext,
-		r.Instance,
+		instance,
 	)
+	if r.SkipClusterRoleBindingManagement {
+		cluster.DisableClusterRoleBindingManagement()
+	}
+	cluster.SetNodeAttributesClusterRoleName(r.NodeAttributesClusterRoleName)
+	cluster.SetOSClientTransport(r.osClientTransport)
 	dashboards := reconcilers.NewDashboardsReconciler(
 		r.Client,
 		ctx,
 		r.Recorder,
 		&reconcilerContext,
-		r.Instance,
+		instance,
 	)
 
 	componentReconcilers := []reconcilers.NamedComponentReconciler{
@@ -223,26 +250,40 @@ func (r *OpenSearchClusterReconciler) deleteExternalResources(ctx context.Contex
 	for _, rec := range componentReconcilers {
 		result, err := rec.Func()
 		if err != nil {
-			helpers.ReconcileErrors.WithLabelValues(r.Instance.Namespace, r.Instance.Name, rec.Name).Inc()
+			helpers.ReconcileErrors.WithLabelValues(instance.Namespace, instance.Name, rec.Name).Inc()
 			return result, err
 		}
 		if result.Requeue {
 			return result, nil
 		}
 	}
-	r.Info("Finished deleting resources")
+	logger.Info("Finished deleting resources")
 	return ctrl.Result{}, nil
 }
 
-func (r *OpenSearchClusterReconciler) reconcilePhasePending(ctx context.Context) (ctrl.Result, error) {
-	r.Info("Start reconcile - Phase: PENDING")
+func (r *OpenSearchClusterReconciler) reconcilePhasePending(ctx context.Context, instance *opensearchv1.OpenSearchCluster, logger logr.Logger) (ctrl.Result, error) {
+	logger.Info("Start reconcile - Phase: PENDING")
 	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		if err := r.Get(ctx, client.ObjectKeyFromObject(r.Instance), r.Instance); err != nil {
+		if err := r.Get(ctx, client.ObjectKeyFromObject(instance), instance); err != nil {
 			return err
 		}
-		r.Instance.Status.Phase = opensearchv1.PhaseRunning
-		r.Instance.Status.ComponentsStatus = make([]opensearchv1.ComponentStatus, 0)
-		return r.Status().Update(ctx, r.Instance)
+		instance.Status.Phase = opensearchv1.PhaseRunning
+		instance.Status.ComponentsStatus = make([]opensearchv1.ComponentStatus, 0)
+		// A CR re-applied over the retained data PVCs of a previous incarnation re-forms that
+		// cluster from disk and must not get a bootstrap pod (#1573). Decide this once, before
+		// anything is created: once the StatefulSets exist their PVCs exist too, so the check
+		// cannot tell a retained cluster from a first bootstrap in progress.
+		if !instance.Status.Initialized {
+			hasRetained, err := builders.HasRetainedMasterPVC(ctx, r.Client, instance)
+			if err != nil {
+				return err
+			}
+			if hasRetained {
+				logger.Info("Existing node pool PVCs found, cluster will re-form from disk without a bootstrap pod")
+				instance.Status.Initialized = true
+			}
+		}
+		return r.Status().Update(ctx, instance)
 	})
 	if err != nil {
 		return ctrl.Result{}, err
@@ -250,83 +291,103 @@ func (r *OpenSearchClusterReconciler) reconcilePhasePending(ctx context.Context)
 	return ctrl.Result{Requeue: true}, nil
 }
 
-func (r *OpenSearchClusterReconciler) reconcilePhaseRunning(ctx context.Context) (ctrl.Result, error) {
-	// Update initialized status first
-	if !r.Instance.Status.Initialized {
+func (r *OpenSearchClusterReconciler) reconcilePhaseRunning(ctx context.Context, instance *opensearchv1.OpenSearchCluster, logger logr.Logger) (ctrl.Result, error) {
+	// Update initialized status first. Only set Initialized when all master pods are ready
+	// and the OpenSearch cluster API is reachable (cluster has formed). This prevents
+	// deleting the bootstrap pod before the cluster has actually bootstrapped, which
+	// can happen with parallel pod management when pods report ready before quorum is formed.
+	if !instance.Status.Initialized {
 		if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
-			if err := r.Get(ctx, client.ObjectKeyFromObject(r.Instance), r.Instance); err != nil {
+			if err := r.Get(ctx, client.ObjectKeyFromObject(instance), instance); err != nil {
 				return err
 			}
-			r.Instance.Status.Initialized = builders.AllMastersReady(ctx, r.Client, r.Instance)
-			return r.Status().Update(ctx, r.Instance)
+			// Check if all master pods are ready and have actually joined the OpenSearch cluster
+			initialized := builders.AllMastersReady(ctx, r.Client, instance)
+			if initialized {
+				initialized = util.ClusterHasAllMasters(
+					k8s.NewK8sClient(r.Client, ctx),
+					ctx,
+					instance,
+					r.osClientTransport,
+					logger,
+				)
+			}
+			instance.Status.Initialized = initialized
+			return r.Status().Update(ctx, instance)
 		}); err != nil {
 			return ctrl.Result{}, err
 		}
 	}
 
 	// Run through all sub controllers to create or update all needed objects
-	reconcilerContext := reconcilers.NewReconcilerContext(r.Recorder, r.Instance, r.Instance.Spec.NodePools)
+	reconcilerContext := reconcilers.NewReconcilerContext(r.Recorder, instance, instance.Spec.NodePools)
 
 	tls := reconcilers.NewTLSReconciler(
 		r.Client,
 		ctx,
 		&reconcilerContext,
-		r.Instance,
+		instance,
 	)
 	securityconfig := reconcilers.NewSecurityconfigReconciler(
 		r.Client,
 		ctx,
 		r.Recorder,
 		&reconcilerContext,
-		r.Instance,
+		instance,
 	)
 	config := reconcilers.NewConfigurationReconciler(
 		r.Client,
 		ctx,
 		r.Recorder,
 		&reconcilerContext,
-		r.Instance,
+		instance,
 	)
 	cluster := reconcilers.NewClusterReconciler(
 		r.Client,
 		ctx,
 		r.Recorder,
 		&reconcilerContext,
-		r.Instance,
+		instance,
 	)
+	if r.SkipClusterRoleBindingManagement {
+		cluster.DisableClusterRoleBindingManagement()
+	}
+	cluster.SetNodeAttributesClusterRoleName(r.NodeAttributesClusterRoleName)
+	cluster.SetOSClientTransport(r.osClientTransport)
 	scaler := reconcilers.NewScalerReconciler(
 		r.Client,
 		ctx,
 		r.Recorder,
 		&reconcilerContext,
-		r.Instance,
+		instance,
+		reconcilers.WithOSClientTransport(r.osClientTransport),
 	)
 	dashboards := reconcilers.NewDashboardsReconciler(
 		r.Client,
 		ctx,
 		r.Recorder,
 		&reconcilerContext,
-		r.Instance,
+		instance,
 	)
 	upgrade := reconcilers.NewUpgradeReconciler(
 		r.Client,
 		ctx,
 		r.Recorder,
 		&reconcilerContext,
-		r.Instance,
+		instance,
 	)
 	restart := reconcilers.NewRollingRestartReconciler(
 		r.Client,
 		ctx,
 		r.Recorder,
 		&reconcilerContext,
-		r.Instance,
+		instance,
 	)
 	snapshotrepository := reconcilers.NewSnapshotRepositoryReconciler(
 		r.Client,
 		ctx,
 		r.Recorder,
-		r.Instance,
+		instance,
 	)
 
 	componentReconcilers := []reconcilers.NamedComponentReconciler{
@@ -340,17 +401,81 @@ func (r *OpenSearchClusterReconciler) reconcilePhaseRunning(ctx context.Context)
 		{Name: restart.Name(), Func: restart.Reconcile},
 		{Name: snapshotrepository.Name(), Func: snapshotrepository.Reconcile},
 	}
+
+	result, pass := runReconcilerChain(componentReconcilers, instance, logger)
+	key := client.ObjectKeyFromObject(instance)
+	if pass.Failure != nil {
+		failures, _ := r.failedPasses.Load(key)
+		pass.ConsecutiveFailures, _ = failures.(int)
+		pass.ConsecutiveFailures++
+		r.failedPasses.Store(key, pass.ConsecutiveFailures)
+	} else {
+		r.failedPasses.Delete(key)
+	}
+
+	if err := reconcilers.UpdateClusterConditions(r.Client, ctx, instance, r.osClientTransport, pass); err != nil {
+		logger.Error(err, "failed to update cluster conditions")
+		if pass.Failure == nil {
+			return result, err
+		}
+	}
+	if pass.Failure != nil {
+		return result, pass.Failure.Err
+	}
+	return result, nil
+}
+
+func runReconcilerChain(componentReconcilers []reconcilers.NamedComponentReconciler, instance *opensearchv1.OpenSearchCluster, logger logr.Logger) (ctrl.Result, reconcilers.PassResult) {
+	const defaultRequeueAfter = 30 * time.Second
+	var minRequeueAfter time.Duration
+	pass := reconcilers.PassResult{}
+
 	for _, rec := range componentReconcilers {
 		result, err := rec.Func()
 		if err != nil {
-			helpers.ReconcileErrors.WithLabelValues(r.Instance.Namespace, r.Instance.Name, rec.Name).Inc()
-			return result, err
+			helpers.ReconcileErrors.WithLabelValues(instance.Namespace, instance.Name, rec.Name).Inc()
+			if reconcilers.IsTerminal(err) {
+				// Permanent config/validation failure: surface it but keep running
+				// later reconcilers (e.g. bad version must not block restart).
+				logger.Info("terminal reconciler error, continuing chain", "reconciler", rec.Name, "error", err.Error())
+				if pass.Terminal == nil {
+					pass.Terminal = &reconcilers.ReconcilerError{Reconciler: rec.Name, Err: err}
+				}
+				continue
+			}
+			pass.StoppedBy = rec.Name
+			pass.Failure = &reconcilers.ReconcilerError{Reconciler: rec.Name, Err: err}
+			return result, pass
 		}
+		// Requeue=true short-circuits so in-progress scaler/upgrade work is exclusive.
 		if result.Requeue {
-			return result, nil
+			pass.StoppedBy = rec.Name
+			return result, pass
+		}
+		// RequeueAfter-only is valid controller-runtime semantics; CombinedResult
+		// often produces it. Track the soonest requested delay instead of always
+		// falling through to the fixed 30s tick.
+		if result.RequeueAfter > 0 {
+			if minRequeueAfter == 0 || result.RequeueAfter < minRequeueAfter {
+				minRequeueAfter = result.RequeueAfter
+			}
 		}
 	}
 
+	requeueAfter := defaultRequeueAfter
+	if minRequeueAfter > 0 && minRequeueAfter < defaultRequeueAfter {
+		requeueAfter = minRequeueAfter
+	}
+
 	// -------- all resources has been created -----------
-	return ctrl.Result{Requeue: true, RequeueAfter: 30 * time.Second}, nil
+	return ctrl.Result{Requeue: true, RequeueAfter: requeueAfter}, pass
+}
+
+// patchMetadata applies mutate to obj and sends only the change. A full Update
+// makes the operator co-own spec fields and breaks server-side apply (Helm 4).
+// The resourceVersion is kept because a merge patch replaces whole lists.
+func patchMetadata(ctx context.Context, c client.Client, obj client.Object, mutate func()) error {
+	orig := obj.DeepCopyObject().(client.Object)
+	mutate()
+	return c.Patch(ctx, obj, client.MergeFromWithOptions(orig, client.MergeFromWithOptimisticLock{}))
 }
