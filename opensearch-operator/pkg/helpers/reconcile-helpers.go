@@ -1,15 +1,57 @@
 package helpers
 
 import (
+	"encoding/hex"
+	"errors"
 	"fmt"
 	"path"
 	"strings"
 
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/utils/ptr"
 
+	"github.com/Masterminds/semver"
 	"github.com/hashicorp/go-version"
 	opensearchv1 "github.com/opensearch-project/opensearch-k8s-operator/opensearch-operator/api/opensearch.org/v1"
 )
+
+var (
+	ErrVersionDowngrade = errors.New("version requested is downgrade")
+	ErrMajorVersionJump = errors.New("version request is more than 1 major version ahead")
+	// ErrInvalidExistingVersion marks the baseline (currently running) version as unparsable,
+	// which is not something the user can fix by picking a different target version. Callers
+	// that validate a requested transition should skip the check rather than block on it.
+	ErrInvalidExistingVersion = errors.New("existing version is not valid semver")
+)
+
+// ValidateVersionTransition checks that newVersion is valid semver, is not a downgrade from
+// existingVersion, and is at most one major version ahead of it. Shared by the upgrade
+// reconciler and the cluster validating webhook so both agree on what transitions are legal.
+func ValidateVersionTransition(existingVersion, newVersion string) error {
+	existing, err := semver.NewVersion(existingVersion)
+	if err != nil {
+		return fmt.Errorf("%w: %q: %w", ErrInvalidExistingVersion, existingVersion, err)
+	}
+
+	requested, err := semver.NewVersion(newVersion)
+	if err != nil {
+		return fmt.Errorf("requested version %q is not valid semver: %w", newVersion, err)
+	}
+
+	// Don't allow version downgrades as they might cause unexpected issues
+	if requested.LessThan(existing) {
+		return ErrVersionDowngrade
+	}
+
+	// Don't allow more than one major version upgrade. Compare majors directly instead of using a
+	// "< nextMajor" constraint: semver constraints treat any prerelease as non-matching when the
+	// constraint itself has none, which would misclassify 2.11.0 -> 3.0.0-alpha1 as a major jump.
+	if requested.Major() > existing.Major()+1 {
+		return ErrMajorVersionJump
+	}
+
+	return nil
+}
 
 func ResolveInitHelperImage(cr *opensearchv1.OpenSearchCluster) (result opensearchv1.ImageSpec) {
 	defaultRepo := "docker.io"
@@ -37,6 +79,15 @@ func ResolveInitHelperImage(cr *opensearchv1.OpenSearchCluster) (result opensear
 	return
 }
 
+// ResolveInitHelperSecurityContext returns the user-provided security context for
+// init helper containers, or the given default if none is configured.
+func ResolveInitHelperSecurityContext(cr *opensearchv1.OpenSearchCluster, defaultContext *corev1.SecurityContext) *corev1.SecurityContext {
+	if cr.Spec.InitHelper.SecurityContext != nil {
+		return cr.Spec.InitHelper.SecurityContext
+	}
+	return defaultContext
+}
+
 func ResolveImage(cr *opensearchv1.OpenSearchCluster, nodePool *opensearchv1.NodePool) (result opensearchv1.ImageSpec) {
 	if cr == nil {
 		return
@@ -47,13 +98,13 @@ func ResolveImage(cr *opensearchv1.OpenSearchCluster, nodePool *opensearchv1.Nod
 	if cr.Spec.General.DefaultRepo != nil {
 		defaultRepo = *cr.Spec.General.DefaultRepo
 	}
-	imageSpec := cr.Spec.General.ImageSpec
-
-	defaultImage := "opensearch"
 
 	// If a general custom image is specified, use it.
-	if imageSpec != nil {
-		if useCustomImage(imageSpec, &result) {
+	if cr.Spec.General.ImageSpec != nil {
+		if useCustomImage(cr.Spec.General.ImageSpec, &result) {
+			if nodePool != nil {
+				mergeImageSpec(nodePool.ImageSpec, &result)
+			}
 			return
 		}
 	}
@@ -61,8 +112,27 @@ func ResolveImage(cr *opensearchv1.OpenSearchCluster, nodePool *opensearchv1.Nod
 	// If a different image repo is requested, use that with the default image
 	// name and version tag.
 	result.Image = ptr.To(fmt.Sprintf("%s:%s",
-		path.Join(defaultRepo, defaultImage), version))
+		path.Join(defaultRepo, "opensearch"), version))
+	mergeImageSpec(cr.Spec.General.ImageSpec, &result)
+	if nodePool != nil {
+		mergeImageSpec(nodePool.ImageSpec, &result)
+	}
 	return
+}
+
+func mergeImageSpec(customImageSpec *opensearchv1.ImageSpec, result *opensearchv1.ImageSpec) {
+	if customImageSpec == nil {
+		return
+	}
+	if customImageSpec.ImagePullPolicy != nil {
+		result.ImagePullPolicy = customImageSpec.ImagePullPolicy
+	}
+	if len(customImageSpec.ImagePullSecrets) > 0 {
+		result.ImagePullSecrets = customImageSpec.ImagePullSecrets
+	}
+	if customImageSpec.Image != nil {
+		result.Image = customImageSpec.Image
+	}
 }
 
 func ResolveDashboardsImage(cr *opensearchv1.OpenSearchCluster) (result opensearchv1.ImageSpec) {
@@ -108,6 +178,23 @@ func useCustomImage(customImageSpec *opensearchv1.ImageSpec, result *opensearchv
 		}
 	}
 	return false
+}
+
+// HasPinnedCustomImage reports whether the cluster pins a full custom OpenSearch image,
+// which causes ResolveImage to ignore spec.general.version for the pod template.
+func HasPinnedCustomImage(cr *opensearchv1.OpenSearchCluster) bool {
+	if cr == nil || cr.Spec.General.ImageSpec == nil {
+		return false
+	}
+	return cr.Spec.General.Image != nil && *cr.Spec.General.Image != ""
+}
+
+// PinnedCustomImage returns the pinned custom image string, or empty if none is set.
+func PinnedCustomImage(cr *opensearchv1.OpenSearchCluster) string {
+	if !HasPinnedCustomImage(cr) {
+		return ""
+	}
+	return *cr.Spec.General.Image
 }
 
 // Function to help identify httpPort, securityConfigPort and securityConfigPath for 1.x and 2.x OpenSearch Operator.
@@ -163,6 +250,18 @@ func VersionCheck(instance *opensearchv1.OpenSearchCluster) (int32, int32, strin
 		securityConfigPath = opensearchHome + "/plugins/opensearch-security/securityconfig"
 	}
 	return httpPort, securityConfigPort, securityConfigPath
+}
+
+// NodeAttributeEnvVar returns the shell- and OpenSearch-safe environment
+// variable name used to carry the value of a node attribute from the init
+// container to the OpenSearch process. OpenSearch resolves node.attr.<name>
+// from this variable via the ${...} placeholder in opensearch.yml, so the name
+// must not contain the dots or dashes that a raw attribute name may have.
+// Hex-encoding the original name is less readable than replacing separators
+// with underscores, but it avoids collisions between valid attributes such as
+// "rack.id", "rack-id", and "rack_id".
+func NodeAttributeEnvVar(attribute string) string {
+	return "NODE_ATTR_" + strings.ToUpper(hex.EncodeToString([]byte(attribute)))
 }
 
 func BuildMainCommand(installerBinary string, pluginsList []string, batchMode bool, entrypoint string) []string {

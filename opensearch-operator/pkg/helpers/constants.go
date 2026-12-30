@@ -3,20 +3,24 @@ package helpers
 import (
 	"os"
 	"strconv"
+	"strings"
 )
 
 const (
 	DashboardConfigName          = "opensearch_dashboards.yml"
 	DashboardChecksumName        = "checksum/dashboards.yml"
+	DashboardTlsChecksumName     = "checksum/dashboards-tls.crt"
 	ClusterLabel                 = "opensearch.org/opensearch-cluster"
 	OldClusterLabel              = "opster.io/opensearch-cluster"
 	JobLabel                     = "opensearch.org/opensearch-job"
 	NodePoolLabel                = "opensearch.org/opensearch-nodepool"
+	OldNodePoolLabel             = "opster.io/opensearch-nodepool"
 	OsUserNameAnnotation         = "opensearchuser/name"
 	OsUserNamespaceAnnotation    = "opensearchuser/namespace"
 	DnsBaseEnvVariable           = "DNS_BASE"
-	ParallelRecoveryEnabled      = "PARALLEL_RECOVERY_ENABLED"
 	SkipInitContainerEnvVariable = "SKIP_INIT_CONTAINER"
+	PodNamespaceEnvVariable      = "POD_NAMESPACE"
+	serviceAccountNamespaceFile  = "/var/run/secrets/kubernetes.io/serviceaccount/namespace"
 )
 
 func SkipInitContainer() bool {
@@ -42,16 +46,16 @@ func ClusterDnsBase() string {
 	return env
 }
 
-func ParallelRecoveryMode() bool {
-	env, found := os.LookupEnv(ParallelRecoveryEnabled)
-
-	if !found || len(env) == 0 {
-		env = "true"
+// OperatorNamespace returns the namespace the operator is running in.
+// It prefers POD_NAMESPACE and falls back to the serviceaccount namespace file.
+// An empty string means the namespace could not be determined.
+func OperatorNamespace() string {
+	if ns := os.Getenv(PodNamespaceEnvVariable); ns != "" {
+		return ns
 	}
-
-	result, err := strconv.ParseBool(env)
+	data, err := os.ReadFile(serviceAccountNamespaceFile)
 	if err != nil {
-		return true
+		return ""
 	}
-	return result
+	return strings.TrimSpace(string(data))
 }

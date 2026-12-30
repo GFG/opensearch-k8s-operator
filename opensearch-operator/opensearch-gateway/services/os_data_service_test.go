@@ -211,6 +211,74 @@ func TestHasShardsOnNodeFromResponse(t *testing.T) {
 	}
 }
 
+// TestShardsOnNodeFromResponseRelocatingSource is the CheckPodSafeToDelete
+// regression for issue #1447: a shard relocating off the node must still count
+// as present so the pod is not deleted while it is the relocation source.
+func TestShardsOnNodeFromResponseRelocatingSource(t *testing.T) {
+	shards := []responses.CatShardsResponse{
+		{Index: "idx", Shard: "0", PrimaryOrReplica: "p", State: "RELOCATING", NodeName: "opensearch-data-1 -> 172.31.233.51 4kGSHQhmRQ-83pvvBbTYow opensearch-data-8"},
+	}
+
+	onSource := shardsOnNodeFromResponse(shards, "opensearch-data-1")
+	if len(onSource) != 1 {
+		t.Fatalf("relocating shard should count on source node, got %d", len(onSource))
+	}
+
+	onTarget := shardsOnNodeFromResponse(shards, "opensearch-data-8")
+	if len(onTarget) != 0 {
+		t.Fatalf("relocating shard should not count on target node, got %d", len(onTarget))
+	}
+
+	// Raw string equality is what CheckPodSafeToDelete used to do and would
+	// miss this shard entirely, reporting the node as empty.
+	if shards[0].NodeName == "opensearch-data-1" {
+		t.Fatal("test fixture is wrong: raw NodeName should be the relocation string")
+	}
+}
+
+func TestGenerateVotingConfigExclusionsPath(t *testing.T) {
+	tests := []struct {
+		name     string
+		query    string
+		expected string
+	}{
+		{
+			name:     "no query",
+			query:    "",
+			expected: "/_cluster/voting_config_exclusions",
+		},
+		{
+			name:     "node_names query",
+			query:    "node_names=masters-2",
+			expected: "/_cluster/voting_config_exclusions?node_names=masters-2",
+		},
+		{
+			name:     "wait_for_removal query",
+			query:    "wait_for_removal=true",
+			expected: "/_cluster/voting_config_exclusions?wait_for_removal=true",
+		},
+		{
+			name:     "wait_for_removal with timeout",
+			query:    "wait_for_removal=true&timeout=10s",
+			expected: "/_cluster/voting_config_exclusions?wait_for_removal=true&timeout=10s",
+		},
+		{
+			name:     "node_names with timeout",
+			query:    "node_names=masters-2&timeout=10s",
+			expected: "/_cluster/voting_config_exclusions?node_names=masters-2&timeout=10s",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			path := generateVotingConfigExclusionsPath(tt.query)
+			got := path.String()
+			if got != tt.expected {
+				t.Errorf("generateVotingConfigExclusionsPath(%q) = %q, want %q", tt.query, got, tt.expected)
+			}
+		})
+	}
+}
+
 func TestDetermineUnsupportedClusterSettings(t *testing.T) {
 	tests := []struct {
 		name                string

@@ -6,6 +6,7 @@ import (
 	cryptotls "crypto/tls"
 	"crypto/x509"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"sort"
@@ -20,6 +21,7 @@ import (
 	"github.com/opensearch-project/opensearch-k8s-operator/opensearch-operator/opensearch-gateway/services"
 	"github.com/opensearch-project/opensearch-k8s-operator/opensearch-operator/pkg/builders"
 	"github.com/opensearch-project/opensearch-k8s-operator/opensearch-operator/pkg/helpers"
+	"github.com/opensearch-project/opensearch-k8s-operator/opensearch-operator/pkg/patch"
 	"github.com/opensearch-project/opensearch-k8s-operator/opensearch-operator/pkg/reconcilers/k8s"
 	"github.com/opensearch-project/opensearch-k8s-operator/opensearch-operator/pkg/tls"
 	appsv1 "k8s.io/api/apps/v1"
@@ -30,6 +32,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/kube-openapi/pkg/validation/errors"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 )
 
@@ -162,6 +165,7 @@ func CreateAdditionalVolumes(
 			})
 		}
 		if volumeConfig.NFS != nil {
+			readOnly = volumeConfig.NFS.ReadOnly
 			retVolumes = append(retVolumes, corev1.Volume{
 				Name: volumeConfig.Name,
 				VolumeSource: corev1.VolumeSource{
@@ -292,6 +296,77 @@ func CreateClientForCluster(
 	)
 }
 
+// CreateAdminCertClientForCluster creates an OpenSearch client that authenticates with the admin
+// certificate, the same one securityadmin uses. The security plugin treats it as super admin, which
+// is required to change reserved users such as admin and kibanaserver through the REST API.
+func CreateAdminCertClientForCluster(
+	k8sClient k8s.K8sClient,
+	cluster *opensearchv1.OpenSearchCluster,
+	adminCertSecretName string,
+	caSecretName string,
+	transport http.RoundTripper,
+) (*services.OsClusterClient, error) {
+	if transport != nil {
+		return services.NewOsClusterClient(OpensearchClusterURL(cluster), "", "", services.WithTransport(transport))
+	}
+
+	tlsCfg, err := loadAdminCertTLSConfig(k8sClient, cluster.Namespace, adminCertSecretName, caSecretName)
+	if err != nil {
+		return nil, err
+	}
+	return services.NewOsClusterClient(OpensearchClusterURL(cluster), "", "", services.WithTLSConfig(tlsCfg))
+}
+
+// loadAdminCertTLSConfig returns a TLS config that presents the admin certificate. The server
+// certificate is verified against the CA but, like securityadmin -nhnv, not against the host name,
+// because user-provided HTTP certificates need not include the cluster service name.
+func loadAdminCertTLSConfig(k8sClient k8s.K8sClient, namespace, adminCertSecretName, caSecretName string) (*cryptotls.Config, error) {
+	secret, err := k8sClient.GetSecret(adminCertSecretName, namespace)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get admin cert secret %s/%s: %w", namespace, adminCertSecretName, err)
+	}
+	cert, err := cryptotls.X509KeyPair(secret.Data[corev1.TLSCertKey], secret.Data[corev1.TLSPrivateKeyKey])
+	if err != nil {
+		return nil, fmt.Errorf("invalid admin cert in secret %s/%s: %w", namespace, adminCertSecretName, err)
+	}
+
+	caPEM := secret.Data[corev1.ServiceAccountRootCAKey]
+	caSource := adminCertSecretName
+	if caSecretName != "" {
+		caSecret, err := k8sClient.GetSecret(caSecretName, namespace)
+		if err != nil {
+			return nil, fmt.Errorf("failed to get CA secret %s/%s: %w", namespace, caSecretName, err)
+		}
+		caPEM = caSecret.Data[corev1.ServiceAccountRootCAKey]
+		caSource = caSecretName
+	}
+	roots := x509.NewCertPool()
+	if !roots.AppendCertsFromPEM(caPEM) {
+		return nil, fmt.Errorf("secret %s/%s contains no valid %q", namespace, caSource, corev1.ServiceAccountRootCAKey)
+	}
+
+	return &cryptotls.Config{
+		Certificates: []cryptotls.Certificate{cert},
+		// The default verification also checks the host name; VerifyConnection checks the chain only.
+		InsecureSkipVerify: true,
+		VerifyConnection: func(state cryptotls.ConnectionState) error {
+			if len(state.PeerCertificates) == 0 {
+				return fmt.Errorf("server presented no certificate")
+			}
+			opts := x509.VerifyOptions{
+				Roots:         roots,
+				Intermediates: x509.NewCertPool(),
+				KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageAny},
+			}
+			for _, intermediate := range state.PeerCertificates[1:] {
+				opts.Intermediates.AddCert(intermediate)
+			}
+			_, err := state.PeerCertificates[0].Verify(opts)
+			return err
+		},
+	}, nil
+}
+
 // loadOperatorClientTLSConfig returns a TLS config configured with a client
 // certificate (and optional CA bundle) loaded from the secret referenced by
 // cluster.Spec.Security.Config.OperatorClientCert. Returns nil, nil when no
@@ -385,9 +460,9 @@ func DataNodesCount(k8sClient k8s.K8sClient, cr *opensearchv1.OpenSearchCluster)
 }
 
 // GetClusterHealth returns the health of OpenSearch cluster
-func GetClusterHealth(k8sClient k8s.K8sClient, ctx context.Context, cluster *opensearchv1.OpenSearchCluster, lg logr.Logger) (opensearchv1.OpenSearchHealth, responses.ClusterHealthResponse) {
+func GetClusterHealth(k8sClient k8s.K8sClient, ctx context.Context, cluster *opensearchv1.OpenSearchCluster, transport http.RoundTripper, lg logr.Logger) (opensearchv1.OpenSearchHealth, responses.ClusterHealthResponse) {
 	healthResponse := responses.ClusterHealthResponse{}
-	osClient, err := CreateClientForCluster(k8sClient, ctx, cluster, nil)
+	osClient, err := CreateClientForCluster(k8sClient, ctx, cluster, transport)
 	if err != nil {
 		lg.V(1).Info(fmt.Sprintf("Failed to create OS client while checking cluster health: %v", err))
 		return opensearchv1.OpenSearchUnknownHealth, healthResponse
@@ -400,6 +475,37 @@ func GetClusterHealth(k8sClient k8s.K8sClient, ctx context.Context, cluster *ope
 	}
 
 	return opensearchv1.OpenSearchHealth(healthResponse.Status), healthResponse
+}
+
+// ClusterHasAllMasters reports whether every expected cluster-manager pod has joined the OpenSearch cluster according to _cat/nodes.
+func ClusterHasAllMasters(k8sClient k8s.K8sClient, ctx context.Context, cluster *opensearchv1.OpenSearchCluster, transport http.RoundTripper, lg logr.Logger) bool {
+	osClient, err := CreateClientForCluster(k8sClient, ctx, cluster, transport)
+	if err != nil {
+		lg.V(1).Info(fmt.Sprintf("Failed to create OS client while checking cluster membership: %v", err))
+		return false
+	}
+
+	nodes, err := osClient.CatNodes()
+	if err != nil {
+		lg.V(1).Info(fmt.Sprintf("Failed to list OpenSearch nodes while checking cluster membership: %v", err))
+		return false
+	}
+
+	return AllMastersJoinedCluster(nodes, builders.ExpectedMasterNodeNames(cluster))
+}
+
+// AllMastersJoinedCluster reports whether every expected node name is present in the listed OpenSearch nodes.
+func AllMastersJoinedCluster(nodes []responses.CatNodesResponse, expected []string) bool {
+	joined := map[string]bool{}
+	for _, n := range nodes {
+		joined[n.Name] = true
+	}
+	for _, name := range expected {
+		if !joined[name] {
+			return false
+		}
+	}
+	return len(expected) > 0
 }
 
 // GetAvailableOpenSearchNodes returns the sum of ready pods for all node pools
@@ -445,6 +551,25 @@ func PodSpecChanged(existing, desired *corev1.Pod) bool {
 	return !apiequality.Semantic.DeepEqual(existingSpec, desiredSpec)
 }
 
+// BootstrapPodNeedsRecreation reports whether the operator's desired bootstrap
+// pod spec has changed since the pod was last applied. Live spec mutations from
+// admission controllers (LimitRange, mutating webhooks) are ignored by comparing
+// against the last-applied annotation rather than the live pod spec. Pods
+// without a last-applied annotation are left running to avoid recreate loops.
+func BootstrapPodNeedsRecreation(existing, desired *corev1.Pod) bool {
+	original, err := patch.DefaultAnnotator.GetOriginalConfiguration(existing)
+	if err != nil || len(original) == 0 {
+		return false
+	}
+
+	lastApplied := &corev1.Pod{}
+	if err := json.Unmarshal(original, lastApplied); err != nil {
+		return false
+	}
+
+	return PodSpecChanged(lastApplied, desired)
+}
+
 func sanitizeBootstrapPodSpec(spec *corev1.PodSpec) {
 	spec.NodeName = ""
 	spec.Tolerations = removeDefaultNodeLifecycleTolerations(spec.Tolerations)
@@ -481,7 +606,14 @@ func isDefaultNodeLifecycleToleration(t corev1.Toleration) bool {
 // been restarted (updated revision) or no longer exists. Call this when DrainDataNodes or
 // SmartScaler use the exclude list, so that a failed RemoveExcludeNodeHost (e.g. connection
 // refused after DeletePod) gets retried and does not leave nodes permanently excluded.
+//
+// Skips cleanup while the scaler has a node in Excluded/Drained — isPodStale treats an
+// up-to-date existing pod as stale, which would strip the live drain exclusion.
 func CleanStaleExclusionList(k8sClient k8s.K8sClient, instance *opensearchv1.OpenSearchCluster, osClient *services.OsClusterClient, logger logr.Logger) (ctrl.Result, error) {
+	if scalerHasExcludeOrDrainInProgress(instance) {
+		logger.V(1).Info("Skipping stale exclusion cleanup; scaler drain in progress")
+		return ctrl.Result{}, nil
+	}
 	excluded, err := services.GetExcludedNodeNames(osClient)
 	if err != nil {
 		return ctrl.Result{}, err
@@ -507,6 +639,31 @@ func CleanStaleExclusionList(k8sClient k8s.K8sClient, instance *opensearchv1.Ope
 	return ctrl.Result{}, nil
 }
 
+// scalerHasExcludeOrDrainInProgress reports whether any Scaler component status is
+// Excluded or Drained (active smart scale-down).
+func scalerHasExcludeOrDrainInProgress(instance *opensearchv1.OpenSearchCluster) bool {
+	for _, cs := range instance.Status.ComponentsStatus {
+		if cs.Component != "Scaler" {
+			continue
+		}
+		if cs.Status == "Excluded" || cs.Status == "Drained" {
+			return true
+		}
+	}
+	return false
+}
+
+// stsOwnsPod reports whether podName is one of sts's replicas.
+func stsOwnsPod(sts appsv1.StatefulSet, podName string) bool {
+	replicas := ptr.Deref(sts.Spec.Replicas, 1)
+	for ord := int32(0); ord < replicas; ord++ {
+		if helpers.ReplicaHostName(sts, ord) == podName {
+			return true
+		}
+	}
+	return false
+}
+
 // isPodStale returns true if the named pod should no longer be in the exclude list:
 // the pod does not exist, or it belongs to our cluster and has the updated revision (already restarted).
 func isPodStale(k8sClient k8s.K8sClient, instance *opensearchv1.OpenSearchCluster, podName string) (bool, error) {
@@ -523,16 +680,30 @@ func isPodStale(k8sClient k8s.K8sClient, instance *opensearchv1.OpenSearchCluste
 		if err != nil {
 			return false, err
 		}
-		replicas := ptr.Deref(sts.Spec.Replicas, 1)
-		for ord := int32(0); ord < replicas; ord++ {
-			if helpers.ReplicaHostName(sts, ord) != podName {
-				continue
-			}
+		if stsOwnsPod(sts, podName) {
 			rev, ok := pod.Labels["controller-revision-hash"]
 			if !ok {
 				return false, fmt.Errorf("pod %s has no controller-revision-hash label", podName)
 			}
+			// A revision match means this pod already restarted in place - safe to clean
+			// up its exclusion. Doesn't apply to a removed nodePool (see below): that
+			// StatefulSet never restarts, so its revision matches from the start.
 			return rev == sts.Status.UpdateRevision, nil
+		}
+	}
+
+	// The nodePool may have been renamed (removed from spec.NodePools, replaced by a
+	// new one). Its StatefulSet is still being drained and removed by the Scaler's
+	// removeStatefulSet, which owns the node's exclusion until that finishes - never
+	// treat it as stale. Only a pod with no owning StatefulSet at all is stale.
+	stsList, err := k8sClient.ListStatefulSets(client.InNamespace(instance.Namespace),
+		client.MatchingLabels{helpers.ClusterLabel: instance.Name})
+	if err != nil {
+		return false, err
+	}
+	for i := range stsList.Items {
+		if stsOwnsPod(stsList.Items[i], podName) {
+			return false, nil
 		}
 	}
 	return true, nil

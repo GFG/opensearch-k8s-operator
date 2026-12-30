@@ -22,6 +22,7 @@ import (
 	monitoring "github.com/prometheus-operator/prometheus-operator/pkg/apis/monitoring/v1"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
@@ -31,6 +32,28 @@ const (
 	PhasePending   = "PENDING"
 	PhaseRunning   = "RUNNING"
 	PhaseUpgrading = "UPGRADING"
+)
+
+// Condition types and reasons written to ClusterStatus.Conditions.
+const (
+	ConditionReady       = "Ready"
+	ConditionProgressing = "Progressing"
+	ConditionDegraded    = "Degraded"
+
+	ReasonReconciled            = "Reconciled"
+	ReasonReconciling           = "Reconciling"
+	ReasonInitializing          = "Initializing"
+	ReasonSecurityConfigPending = "SecurityConfigPending"
+	ReasonUpgrading             = "Upgrading"
+	ReasonScaling               = "Scaling"
+	ReasonRollingRestart        = "RollingRestart"
+	ReasonClusterUnreachable    = "ClusterUnreachable"
+	ReasonPodsNotReady          = "PodsNotReady"
+	ReasonAsExpected            = "AsExpected"
+	ReasonClusterRed            = "ClusterRed"
+	ReasonStuckPod              = "StuckPod"
+	ReasonDrainStalled          = "DrainStalled"
+	ReasonReconcileError        = "ReconcileError"
 )
 
 // OpenSearchHealth is the health of the cluster as returned by the health API.
@@ -70,6 +93,8 @@ type GeneralConfig struct {
 	// Additional volumes to mount to all pods in the cluster
 	AdditionalVolumes []AdditionalVolume `json:"additionalVolumes,omitempty"`
 	Monitoring        MonitoringConfig   `json:"monitoring,omitempty"`
+	// Opt-in, ingress-only NetworkPolicy for cluster pods. Default off.
+	NetworkPolicy NetworkPolicyConfig `json:"networkPolicy,omitempty"`
 	// Populate opensearch keystore before startup
 	Keystore             []KeystoreValue      `json:"keystore,omitempty"`
 	SnapshotRepositories []SnapshotRepoConfig `json:"snapshotRepositories,omitempty"`
@@ -77,9 +102,7 @@ type GeneralConfig struct {
 	PodSecurityContext *corev1.PodSecurityContext `json:"podSecurityContext,omitempty"`
 	// Set security context for the cluster pods' container
 	SecurityContext *corev1.SecurityContext `json:"securityContext,omitempty"`
-	// Set the retention policy for the cluster PVCs
-	PersistentVolumeClaimRetentionPolicy *appsv1.StatefulSetPersistentVolumeClaimRetentionPolicy `json:"persistentVolumeClaimRetentionPolicy,omitempty"`
-	HostAliases                          []corev1.HostAlias                                      `json:"hostAliases,omitempty"`
+	HostAliases     []corev1.HostAlias      `json:"hostAliases,omitempty"`
 	// Operator cluster URL. If set, the operator will use this URL to communicate with OpenSearch
 	// instead of the default internal Kubernetes service DNS name.
 	OperatorClusterURL *string `json:"operatorClusterURL,omitempty"`
@@ -87,8 +110,33 @@ type GeneralConfig struct {
 	Grpc *GrpcConfig `json:"grpc,omitempty"`
 	// HostNetwork enables host networking for all pods in the cluster.
 	HostNetwork bool `json:"hostNetwork,omitempty"`
+	// Set the retention policy for the cluster PVCs
+	PersistentVolumeClaimRetentionPolicy *appsv1.StatefulSetPersistentVolumeClaimRetentionPolicy `json:"persistentVolumeClaimRetentionPolicy,omitempty"`
 	// OpenSearch installation directory inside the container. Defaults to /usr/share/opensearch if not set.
 	OpenSearchHome string `json:"opensearchHome,omitempty"`
+	// NodeAttributes derives OpenSearch node attributes (node.attr.*) from
+	// Kubernetes node labels at runtime. For each entry the operator injects an
+	// init container that reads the label off the node hosting the pod and
+	// exposes its value to OpenSearch, enabling shard allocation awareness
+	// (e.g. zone or rack awareness) without splitting topology into separate
+	// node pools. The pods' ServiceAccount must be allowed to "get" nodes.
+	NodeAttributes []NodeAttribute `json:"nodeAttributes,omitempty"`
+}
+
+// NodeAttribute maps a Kubernetes node label onto an OpenSearch node attribute
+// so that shard allocation awareness can follow the cluster's physical topology.
+type NodeAttribute struct {
+	// Name is the OpenSearch node attribute, i.e. the suffix after "node.attr.".
+	// For zone awareness configured with
+	// cluster.routing.allocation.awareness.attributes: zone this is "zone",
+	// yielding the node.attr.zone setting.
+	//+kubebuilder:validation:Required
+	//+kubebuilder:validation:Pattern=`^[a-zA-Z0-9][a-zA-Z0-9_.-]*$`
+	Name string `json:"name"`
+	// NodeLabel is the Kubernetes node label whose value is copied into the
+	// attribute, e.g. "topology.kubernetes.io/zone".
+	//+kubebuilder:validation:Required
+	NodeLabel string `json:"nodeLabel"`
 }
 
 type PdbConfig struct {
@@ -101,6 +149,11 @@ type InitHelperConfig struct {
 	*ImageSpec `json:",inline,omitempty"`
 	Resources  corev1.ResourceRequirements `json:"resources,omitempty"`
 	Version    *string                     `json:"version,omitempty"`
+	// SecurityContext replaces the default security context of the init helper containers.
+	// Note that the chown init container needs to run as root and the sysctl init container
+	// needs to run privileged, so an override must provide equivalent permissions for those
+	// containers to keep working.
+	SecurityContext *corev1.SecurityContext `json:"securityContext,omitempty"`
 }
 
 type ProbesConfig struct {
@@ -127,6 +180,7 @@ type CommandProbeConfig struct {
 }
 
 type NodePool struct {
+	*ImageSpec                `json:",inline,omitempty"`
 	Component                 string                            `json:"component"`
 	Replicas                  int32                             `json:"replicas"`
 	DiskSize                  resource.Quantity                 `json:"diskSize,omitempty"`
@@ -156,7 +210,7 @@ type NodePool struct {
 
 // PersistenceConfig defines options for data persistence
 type PersistenceConfig struct {
-	PersistenceSource `json:","`
+	PersistenceSource `json:",inline"`
 }
 
 type PersistenceSource struct {
@@ -197,6 +251,15 @@ type MonitoringConfigTLS struct {
 	InsecureSkipVerify bool   `json:"insecureSkipVerify,omitempty"`
 }
 
+// NetworkPolicyConfig controls an operator-managed, ingress-only NetworkPolicy
+// for OpenSearch cluster pods. Egress is left unrestricted.
+type NetworkPolicyConfig struct {
+	// Enable operator-managed NetworkPolicy for this cluster. Default false.
+	Enable bool `json:"enable,omitempty"`
+	// Extra ingress peers in addition to the built-in intra-cluster / Dashboards / operator rules.
+	ExtraIngress []networkingv1.NetworkPolicyPeer `json:"extraIngress,omitempty"`
+}
+
 type BootstrapConfig struct {
 	Resources    corev1.ResourceRequirements `json:"resources,omitempty"`
 	Tolerations  []corev1.Toleration         `json:"tolerations,omitempty"`
@@ -230,7 +293,7 @@ type DashboardsConfig struct {
 	Enable     bool                        `json:"enable,omitempty"`
 	Resources  corev1.ResourceRequirements `json:"resources,omitempty"`
 	//+kubebuilder:default=1
-	Replicas int32                `json:"replicas,omitempty"`
+	Replicas *int32               `json:"replicas,omitempty"`
 	Tls      *DashboardsTlsConfig `json:"tls,omitempty"`
 	Version  string               `json:"version,omitempty"`
 	// Base Path for Opensearch Clusters running behind a reverse proxy
@@ -257,6 +320,16 @@ type DashboardsConfig struct {
 	PriorityClassName string                  `json:"priorityClassName,omitempty"`
 	// OpenSearch Dashboards installation directory inside the container. Defaults to /usr/share/opensearch-dashboards if not set.
 	OpenSearchDashboardsHome string `json:"opensearchDashboardsHome,omitempty"`
+	// Timings of the Dashboards probes. Fields left unset keep the operator defaults.
+	Probes *DashboardsProbesConfig `json:"probes,omitempty"`
+}
+
+// +kubebuilder:validation:XValidation:rule="!has(self.startup) || !has(self.startup.successThreshold) || self.startup.successThreshold == 1",message="startup.successThreshold must be 1"
+// +kubebuilder:validation:XValidation:rule="!has(self.liveness) || !has(self.liveness.successThreshold) || self.liveness.successThreshold == 1",message="liveness.successThreshold must be 1"
+type DashboardsProbesConfig struct {
+	Startup   *ProbeConfig `json:"startup,omitempty"`
+	Liveness  *ProbeConfig `json:"liveness,omitempty"`
+	Readiness *ProbeConfig `json:"readiness,omitempty"`
 }
 
 type DashboardsTlsConfig struct {
@@ -264,6 +337,11 @@ type DashboardsTlsConfig struct {
 	Enable bool `json:"enable,omitempty"`
 	// Generate certificate, if false secret must be provided
 	Generate bool `json:"generate,omitempty"`
+	// Automatically rotate the generated certificate this many days before it expires, set to -1 to disable.
+	// Only applies to operator-generated certificates. Expired or unparseable certificates are
+	// always regenerated regardless of this setting.
+	//+kubebuilder:default=30
+	RotateDaysBeforeExpiry int `json:"rotateDaysBeforeExpiry,omitempty"`
 	// TLS certificate configuration
 	TlsCertificateConfig `json:",omitempty"`
 }
@@ -294,8 +372,10 @@ type TlsConfigTransport struct {
 	Generate bool `json:"generate,omitempty"`
 	// Configure transport node certificate
 	PerNode bool `json:"perNode,omitempty"`
-	// Automatically rotate certificates before they expire, set to -1 to disable
-	//+kubebuilder:default=-1
+	// Automatically rotate certificates this many days before they expire, set to -1 to disable.
+	// Only applies to operator-generated certificates. Expired or unparseable certificates are
+	// always regenerated regardless of this setting.
+	//+kubebuilder:default=30
 	RotateDaysBeforeExpiry int `json:"rotateDaysBeforeExpiry,omitempty"`
 	//
 	TlsCertificateConfig `json:",omitempty"`
@@ -321,8 +401,10 @@ type TlsConfigHttp struct {
 	Generate bool `json:"generate,omitempty"`
 	// Custom FQDN to use for the HTTP certificate. If not set, the operator will use the default cluster DNS names.
 	CustomFQDN *string `json:"customFQDN,omitempty"`
-	// Automatically rotate certificates before they expire, set to -1 to disable
-	//+kubebuilder:default=-1
+	// Automatically rotate certificates this many days before they expire, set to -1 to disable.
+	// Only applies to operator-generated certificates. Expired or unparseable certificates are
+	// always regenerated regardless of this setting.
+	//+kubebuilder:default=30
 	RotateDaysBeforeExpiry int `json:"rotateDaysBeforeExpiry,omitempty"`
 	//
 	TlsCertificateConfig `json:",omitempty"`
@@ -331,15 +413,15 @@ type TlsConfigHttp struct {
 }
 
 type TlsCertificateConfig struct {
-	// Optional, name of a TLS secret that contains ca.crt, tls.key and tls.crt data. If ca.crt is in a different secret provide it via the caSecret field
+	// Optional, name of a TLS secret that contains ca.crt, tls.key and tls.crt data. If ca.crt is in a different secret provide it via the caSecret field. For OpenSearch node certificates, tls.key must be an unencrypted PKCS#8 PEM private key ("BEGIN PRIVATE KEY"); the OpenSearch security plugin cannot load PKCS#1 ("BEGIN RSA PRIVATE KEY") or SEC1 ("BEGIN EC PRIVATE KEY") keys, which is what cert-manager issues by default unless privateKey.encoding: PKCS8 is set on the Certificate. Not required for Dashboards TLS.
 	Secret corev1.LocalObjectReference `json:"secret,omitempty"`
 	// Optional, secret that contains the ca certificate as ca.crt. If this and generate=true is set the existing CA cert from that secret is used to generate the node certs. In this case must contain ca.crt and ca.key fields
 	CaSecret corev1.LocalObjectReference `json:"caSecret,omitempty"`
 	// Duration controls the validity period of generated certificates (e.g. "8760h", "720h").
 	//+kubebuilder:default:="8760h"
 	Duration *metav1.Duration `json:"duration,omitempty"`
-	// Enable hot reloading of TLS certificates. When enabled, certificates are mounted as directories instead of using subPath, allowing Kubernetes to update certificate files when secrets are updated.
-	EnableHotReload bool `json:"enableHotReload,omitempty"`
+	// Enable hot reloading of OpenSearch node TLS certificates so nodes pick up renewed certificates without a restart. Requires OpenSearch >= 2.19.1. Defaults to true on OpenSearch 3.x and above. Not used for Dashboards TLS.
+	EnableHotReload *bool `json:"enableHotReload,omitempty"`
 }
 
 // Reference to a secret
@@ -352,7 +434,7 @@ type SecurityConfig struct {
 	// Optional secret that contains the different yml files of the opensearch-security config (config.yml, internal_users.yml, ...).
 	// When omitted the operator seeds the cluster with its bundled defaults.
 	SecurityconfigSecret corev1.LocalObjectReference `json:"securityConfigSecret,omitempty"`
-	// TLS Secret that contains a client certificate (tls.key, tls.crt, ca.crt) with admin rights in the opensearch cluster. Must be set if http certificates are provided by user and not generated
+	// TLS Secret that contains a client certificate (tls.key, tls.crt, ca.crt) with admin rights in the opensearch cluster. Must be set if http certificates are provided by user and not generated. tls.key must be an unencrypted PKCS#8 PEM private key ("BEGIN PRIVATE KEY"); the OpenSearch security plugin (and securityadmin.sh) cannot load PKCS#1 or SEC1 keys.
 	AdminSecret corev1.LocalObjectReference `json:"adminSecret,omitempty"`
 	// Secret that contains fields username and password to be used by the operator to access the opensearch cluster for node draining. Must be set if custom securityconfig is provided.
 	AdminCredentialsSecret corev1.LocalObjectReference `json:"adminCredentialsSecret,omitempty"`
@@ -457,7 +539,8 @@ type GrpcConfig struct {
 type ClusterSpec struct {
 	// INSERT ADDITIONAL SPEC FIELDS - desired state of cluster
 	// Important: Run "make" to regenerate code after modifying this file
-	General    GeneralConfig    `json:"general,omitempty"`
+	General GeneralConfig `json:"general,omitempty"`
+	// +kubebuilder:default={smartScaler:true}
 	ConfMgmt   ConfMgmt         `json:"confMgmt,omitempty"`
 	Bootstrap  BootstrapConfig  `json:"bootstrap,omitempty"`
 	Dashboards DashboardsConfig `json:"dashboards,omitempty"`
@@ -470,6 +553,16 @@ type ClusterSpec struct {
 type ClusterStatus struct {
 	// INSERT ADDITIONAL STATUS FIELD - define observed state of cluster
 	// Important: Run "make" to regenerate code after modifying this file
+
+	// ObservedGeneration is the metadata.generation the controller has acted on.
+	// +optional
+	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
+	// Conditions holds the Ready, Progressing and Degraded conditions.
+	// +optional
+	// +listType=map
+	// +listMapKey=type
+	Conditions []metav1.Condition `json:"conditions,omitempty"`
+
 	Phase            string            `json:"phase,omitempty"`
 	ComponentsStatus []ComponentStatus `json:"componentsStatus"`
 	Version          string            `json:"version,omitempty"`
@@ -479,6 +572,9 @@ type ClusterStatus struct {
 	Health               OpenSearchHealth `json:"health,omitempty"`
 	AdminSecretCreated   bool             `json:"adminsecretcreated,omitempty"`
 	ContextSecretCreated bool             `json:"contextsecretcreated,omitempty"`
+	// SecurityConfig records the securityconfig last applied to the cluster successfully, so that
+	// later changes only re-apply the files that changed.
+	SecurityConfig *SecurityConfigStatus `json:"securityConfig,omitempty"`
 }
 
 // +kubebuilder:object:root=true
@@ -489,6 +585,7 @@ type ClusterStatus struct {
 // +kubebuilder:printcolumn:name="nodes",type="integer",JSONPath=".status.availableNodes",description="Available nodes"
 // +kubebuilder:printcolumn:name="version",type="string",JSONPath=".status.version",description="Opensearch version"
 // +kubebuilder:printcolumn:name="phase",type="string",JSONPath=".status.phase"
+// +kubebuilder:printcolumn:name="ready",type="string",JSONPath=".status.conditions[?(@.type==\"Ready\")].status"
 // +kubebuilder:printcolumn:name="age",type="date",JSONPath=".metadata.creationTimestamp"
 type OpenSearchCluster struct {
 	metav1.TypeMeta   `json:",inline"`
@@ -503,6 +600,18 @@ type ComponentStatus struct {
 	Status      string   `json:"status,omitempty"`
 	Description string   `json:"description,omitempty"`
 	Conditions  []string `json:"conditions,omitempty"`
+}
+
+// SecurityConfigStatus records what the operator last applied to the security index successfully.
+type SecurityConfigStatus struct {
+	// Checksums of the securityconfig files last applied, keyed by file name. For internal_users.yml
+	// the checksum covers the file as supplied (or bundled), without the operator-managed password hashes.
+	AppliedChecksums map[string]string `json:"appliedChecksums,omitempty"`
+	// Checksum of the operator-managed admin and Dashboards user password hashes last applied.
+	// The Dashboards user is kibanaserver unless the credentials secret names another user.
+	ManagedUsersChecksum string `json:"managedUsersChecksum,omitempty"`
+	// Checksum of the last successful securityconfig update job recorded here.
+	UpdateJobChecksum string `json:"updateJobChecksum,omitempty"`
 }
 
 // +kubebuilder:object:root=true

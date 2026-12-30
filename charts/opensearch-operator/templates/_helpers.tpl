@@ -60,3 +60,35 @@ Create the name of the service account to use
 {{- default "default" .Values.serviceAccount.name }}
 {{- end }}
 {{- end }}
+
+{{/*
+Return whether deprecated opensearch.opster.io/v1 API support is enabled.
+Missing legacyAPI values default to true for upgrade compatibility.
+*/}}
+{{- define "opensearch-operator.legacyAPIEnabled" -}}
+{{- if hasKey .Values "legacyAPI" -}}
+{{- if .Values.legacyAPI -}}
+{{- ne .Values.legacyAPI.enabled false -}}
+{{- else -}}
+true
+{{- end -}}
+{{- else -}}
+true
+{{- end -}}
+{{- end }}
+
+{{/*
+Return whether CRDs are annotated with helm.sh/resource-policy: keep.
+Missing crds values default to true so upgrades with --reuse-values keep CRDs.
+*/}}
+{{- define "opensearch-operator.keepCRDs" -}}
+{{- if hasKey .Values "crds" -}}
+{{- if .Values.crds -}}
+{{- ne .Values.crds.keep false -}}
+{{- else -}}
+true
+{{- end -}}
+{{- else -}}
+true
+{{- end -}}
+{{- end }}

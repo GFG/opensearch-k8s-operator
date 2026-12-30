@@ -62,17 +62,19 @@ func (r *ConfigurationReconciler) Reconcile() (ctrl.Result, error) {
 		}
 	}
 
+	hasNodeAttributes := len(r.instance.Spec.General.NodeAttributes) > 0
+
 	if len(r.instance.Spec.General.AdditionalVolumes) == 0 &&
 		len(r.reconcilerContext.OpenSearchConfig) == 0 &&
-		!hasGeneralConfig && !hasNodePoolConfig {
+		!hasGeneralConfig && !hasNodePoolConfig && !hasNodeAttributes {
 		return ctrl.Result{}, nil
-	}
-	systemIndices, err := json.Marshal(services.AdditionalSystemIndices)
-	if err != nil {
-		return ctrl.Result{}, err
 	}
 
 	if helpers.IsSecurityPluginEnabled(r.instance) {
+		systemIndices, err := json.Marshal(services.AdditionalSystemIndices)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
 		// Add some default config for the security plugin
 		r.reconcilerContext.AddConfig("plugins.security.audit.type", "internal_opensearch")
 		r.reconcilerContext.AddConfig("plugins.security.enable_snapshot_restore_privilege", "true")
@@ -80,8 +82,6 @@ func (r *ConfigurationReconciler) Reconcile() (ctrl.Result, error) {
 		r.reconcilerContext.AddConfig("plugins.security.restapi.roles_enabled", `["all_access", "security_rest_api_access"]`)
 		r.reconcilerContext.AddConfig("plugins.security.system_indices.enabled", "true")
 		r.reconcilerContext.AddConfig("plugins.security.system_indices.indices", string(systemIndices))
-	} else {
-		r.reconcilerContext.AddConfig("plugins.security.disabled", "true")
 	}
 
 	// Process gRPC configuration
@@ -90,6 +90,16 @@ func (r *ConfigurationReconciler) Reconcile() (ctrl.Result, error) {
 	// Add General.AdditionalConfig to reconciler context (for base config)
 	for k, v := range r.instance.Spec.General.AdditionalConfig {
 		r.reconcilerContext.AddConfig(k, v)
+	}
+
+	// Map each Kubernetes node label onto a node.attr.* setting. The value is an
+	// environment variable placeholder resolved per-pod at startup by the
+	// node-attributes init container (see pkg/builders).
+	for _, attr := range r.instance.Spec.General.NodeAttributes {
+		r.reconcilerContext.AddConfig(
+			fmt.Sprintf("node.attr.%s", attr.Name),
+			fmt.Sprintf("${%s}", helpers.NodeAttributeEnvVar(attr.Name)),
+		)
 	}
 
 	// Helper function to parse string value to determine its actual type
@@ -152,7 +162,7 @@ func (r *ConfigurationReconciler) Reconcile() (ctrl.Result, error) {
 			}
 			sort.Strings(keys)
 			for _, key := range keys {
-				sb.WriteString(fmt.Sprintf("%s: %s\n", key, config[key]))
+				fmt.Fprintf(&sb, "%s: %s\n", key, config[key])
 			}
 			return sb.String()
 		}
@@ -273,6 +283,9 @@ func (r *ConfigurationReconciler) buildConfigMapForNodePool(data string, name st
 
 func (r *ConfigurationReconciler) createHashForNodePool(nodePool opensearchv1.NodePool, data string, volumeData []byte) (*ctrl.Result, error) {
 	combinedData := append([]byte(data), volumeData...)
+	// Without hot reload, renewed TLS certificates must roll the pods even
+	// though they do not alter opensearch.yml
+	combinedData = append(combinedData, []byte(strings.Join(r.reconcilerContext.CertHashData, ","))...)
 
 	found, nodePoolHash := r.reconcilerContext.fetchNodePoolHash(nodePool.Component)
 	// If we don't find the NodePoolConfig this indicates there's been an update to the CR

@@ -12,9 +12,14 @@ import (
 	opensearchv1 "github.com/opensearch-project/opensearch-k8s-operator/opensearch-operator/api/opensearch.org/v1"
 	"github.com/opensearch-project/opensearch-k8s-operator/opensearch-operator/pkg/helpers"
 	monitoring "github.com/prometheus-operator/prometheus-operator/pkg/apis/monitoring/v1"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/types"
 )
 
 func ClusterDescWithVersion(version string) opensearchv1.OpenSearchCluster {
@@ -76,6 +81,20 @@ func ClusterDescWithAdditionalConfigs(addtitionalConfig map[string]string, boots
 
 var _ = Describe("Builders", func() {
 	When("Constructing a STS for a NodePool", func() {
+		It("should accept every vendor value allowed by the CRD enum", func() {
+			for _, vendor := range []string{"", "Opensearch", "Op", "OP", "os", "opensearch"} {
+				clusterObject := ClusterDescWithVersion("2.2.1")
+				clusterObject.Spec.General.Vendor = vendor
+				Expect(func() {
+					NewSTSForNodePool("foobar", &clusterObject, opensearchv1.NodePool{}, "foobar", nil, nil)
+				}).NotTo(Panic(), "vendor %q", vendor)
+			}
+		})
+		It("should use Parallel podManagementPolicy", func() {
+			clusterObject := ClusterDescWithVersion("2.2.1")
+			result := NewSTSForNodePool("foobar", &clusterObject, opensearchv1.NodePool{}, "foobar", nil, nil)
+			Expect(result.Spec.PodManagementPolicy).To(Equal(appsv1.ParallelPodManagement))
+		})
 		It("should include the init containers as SKIP_INIT_CONTAINER is not set", func() {
 			clusterObject := ClusterDescWithVersion("2.2.1")
 			result := NewSTSForNodePool("foobar", &clusterObject, opensearchv1.NodePool{}, "foobar", nil, nil)
@@ -136,7 +155,7 @@ var _ = Describe("Builders", func() {
 				Value: "master",
 			}))
 		})
-		It("should accept the warm role", func() {
+		It("should accept the warm role without the searchable snapshot flag", func() {
 			clusterObject := ClusterDescWithVersion("3.0.0")
 			nodePool := opensearchv1.NodePool{
 				Component: "masters",
@@ -146,6 +165,10 @@ var _ = Describe("Builders", func() {
 			Expect(result.Spec.Template.Spec.Containers[0].Env).To(ContainElement(corev1.EnvVar{
 				Name:  "node.roles",
 				Value: "warm",
+			}))
+			Expect(result.Spec.Template.Spec.Containers[0].Env).To(ContainElement(corev1.EnvVar{
+				Name:  "OPENSEARCH_JAVA_OPTS",
+				Value: "-Xms512M -Xmx512M -Dopensearch.transport.cname_in_publish_address=true",
 			}))
 		})
 		It("should convert the warm role", func() {
@@ -234,6 +257,19 @@ var _ = Describe("Builders", func() {
 			clusterObject := ClusterDescWithVersion("2.2.1")
 			result := NewSTSForNodePool("foobar", &clusterObject, opensearchv1.NodePool{}, "foobar", nil, nil)
 			Expect(result.Spec.Template.Spec.InitContainers[0].Image).To(Equal("docker.io/busybox:latest"))
+		})
+		It("should use node pool image when configured", func() {
+			clusterObject := ClusterDescWithVersion("2.17.1")
+			customImage := "custom/cuda-opensearch:2.17.1"
+			nodePool := opensearchv1.NodePool{
+				Component: "ml",
+				Roles:     []string{"ml"},
+				ImageSpec: &opensearchv1.ImageSpec{
+					Image: &customImage,
+				},
+			}
+			result := NewSTSForNodePool("foobar", &clusterObject, nodePool, "foobar", nil, nil)
+			Expect(result.Spec.Template.Spec.Containers[0].Image).To(Equal(customImage))
 		})
 		It("should use a custom dns name when env variable is set as cluster url", func() {
 			customDns := "custom.domain"
@@ -349,6 +385,37 @@ var _ = Describe("Builders", func() {
 			result := NewSTSForNodePool("foobar", &clusterObject, opensearchv1.NodePool{}, "foobar", nil, nil)
 			Expect(result.Spec.Template.Spec.SecurityContext).To(Equal(podSecurityContext))
 			Expect(result.Spec.Template.Spec.Containers[0].SecurityContext).To(Equal(securityContext))
+		})
+
+		It("should use the custom initHelper security context for init containers if set", func() {
+			initSecurityContext := &corev1.SecurityContext{
+				RunAsUser:      ptr.To(int64(0)),
+				Privileged:     ptr.To(true),
+				SeccompProfile: &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
+			}
+			clusterObject := ClusterDescWithVersion("2.2.1")
+			clusterObject.Spec.General.SetVMMaxMapCount = ptr.To(true)
+			clusterObject.Spec.InitHelper.SecurityContext = initSecurityContext
+			result := NewSTSForNodePool("foobar", &clusterObject, opensearchv1.NodePool{}, "foobar", nil, nil)
+			for _, container := range result.Spec.Template.Spec.InitContainers {
+				Expect(container.SecurityContext).To(Equal(initSecurityContext))
+			}
+
+			bootstrapPod := NewBootstrapPod(&clusterObject, nil, nil)
+			for _, container := range bootstrapPod.Spec.InitContainers {
+				Expect(container.SecurityContext).To(Equal(initSecurityContext))
+			}
+		})
+
+		It("should keep the default init container security contexts if no custom one is set", func() {
+			clusterObject := ClusterDescWithVersion("2.2.1")
+			clusterObject.Spec.General.SetVMMaxMapCount = ptr.To(true)
+			result := NewSTSForNodePool("foobar", &clusterObject, opensearchv1.NodePool{}, "foobar", nil, nil)
+			initContainers := result.Spec.Template.Spec.InitContainers
+			Expect(initContainers[0].Name).To(Equal("init"))
+			Expect(initContainers[0].SecurityContext.RunAsUser).To(Equal(ptr.To(int64(0))))
+			Expect(initContainers[1].Name).To(Equal("init-sysctl"))
+			Expect(initContainers[1].SecurityContext.Privileged).To(Equal(ptr.To(true)))
 		})
 		It("should use default storageclass if no persistence specified", func() {
 			clusterObject := ClusterDescWithVersion("2.2.1")
@@ -592,9 +659,72 @@ var _ = Describe("Builders", func() {
 			Expect(result.Spec.Template.Spec.InitContainers[0].Name).To(Equal("custom-init1"))
 			Expect(result.Spec.Template.Spec.InitContainers[1].Name).To(Equal("custom-init2"))
 		})
+
+		It("should disable the security plugin through the entrypoint when no TLS is set", func() {
+			disabledEnv := []corev1.EnvVar{
+				{Name: "DISABLE_INSTALL_DEMO_CONFIG", Value: "true"},
+				{Name: "DISABLE_SECURITY_PLUGIN", Value: "true"},
+			}
+			nodePool := opensearchv1.NodePool{Component: "masters", Roles: []string{"cluster_manager"}}
+			clusterObject := ClusterDescWithVersion("2.2.1")
+
+			sts := NewSTSForNodePool("foobar", &clusterObject, nodePool, "foobar", nil, nil)
+			Expect(sts.Spec.Template.Spec.Containers[0].Env).To(ContainElements(disabledEnv))
+
+			clusterObject.Spec.Security = &opensearchv1.Security{
+				Tls: &opensearchv1.TlsConfig{Transport: &opensearchv1.TlsConfigTransport{Generate: true}},
+			}
+			sts = NewSTSForNodePool("foobar", &clusterObject, nodePool, "foobar", nil, nil)
+			Expect(sts.Spec.Template.Spec.Containers[0].Env).ToNot(ContainElement(disabledEnv[0]))
+			Expect(sts.Spec.Template.Spec.Containers[0].Env).ToNot(ContainElement(disabledEnv[1]))
+		})
+
+		It("should let node pool env override the security plugin disable variables", func() {
+			nodePool := opensearchv1.NodePool{
+				Component: "masters",
+				Roles:     []string{"cluster_manager"},
+				Env: []corev1.EnvVar{
+					{Name: "DISABLE_SECURITY_PLUGIN", Value: "false"},
+				},
+			}
+			clusterObject := ClusterDescWithVersion("2.2.1")
+			env := NewSTSForNodePool("foobar", &clusterObject, nodePool, "foobar", nil, nil).Spec.Template.Spec.Containers[0].Env
+
+			operatorIdx, userIdx := -1, -1
+			for i, e := range env {
+				if e.Name == "DISABLE_SECURITY_PLUGIN" && e.Value == "true" {
+					operatorIdx = i
+				}
+				if e.Name == "DISABLE_SECURITY_PLUGIN" && e.Value == "false" {
+					userIdx = i
+				}
+			}
+			Expect(operatorIdx).To(BeNumerically(">=", 0))
+			Expect(userIdx).To(BeNumerically(">", operatorIdx))
+		})
 	})
 
 	When("Constructing a bootstrap pod", func() {
+		It("should never become ready so that it stays out of the cluster service endpoints", func() {
+			clusterObject := ClusterDescWithVersion("2.2.1")
+			result := NewBootstrapPod(&clusterObject, nil, nil)
+
+			readinessProbe := result.Spec.Containers[0].ReadinessProbe
+			Expect(readinessProbe).ToNot(BeNil())
+			Expect(readinessProbe.Exec).ToNot(BeNil())
+			Expect(readinessProbe.Exec.Command).To(Equal([]string{"/bin/false"}))
+		})
+
+		It("should be selected by the client services and resolvable through the discovery service", func() {
+			clusterObject := ClusterDescWithVersion("2.2.1")
+			result := NewBootstrapPod(&clusterObject, nil, nil)
+
+			Expect(result.Labels).To(HaveKeyWithValue(helpers.ClusterLabel, clusterObject.Name))
+			Expect(NewServiceForCR(&clusterObject).Spec.Selector).To(HaveKeyWithValue(helpers.ClusterLabel, clusterObject.Name))
+			Expect(NewNodePortService(&clusterObject).Spec.Selector).To(HaveKeyWithValue(helpers.ClusterLabel, clusterObject.Name))
+			Expect(NewDiscoveryServiceForCR(&clusterObject).Spec.PublishNotReadyAddresses).To(BeTrue())
+		})
+
 		It("should use General.DefaultRepo for the InitHelper image if configured", func() {
 			clusterObject := ClusterDescWithVersion("2.2.1")
 			customRepository := "mycustomrepo.cr"
@@ -619,6 +749,41 @@ var _ = Describe("Builders", func() {
 				Name:  mockKey,
 				Value: "/opensearch-operated",
 			}))
+		})
+
+		It("should disable the security plugin through the entrypoint when no TLS is set", func() {
+			disabledEnv := []corev1.EnvVar{
+				{Name: "DISABLE_INSTALL_DEMO_CONFIG", Value: "true"},
+				{Name: "DISABLE_SECURITY_PLUGIN", Value: "true"},
+			}
+			clusterObject := ClusterDescWithVersion("2.2.1")
+			Expect(NewBootstrapPod(&clusterObject, nil, nil).Spec.Containers[0].Env).To(ContainElements(disabledEnv))
+
+			clusterObject.Spec.Security = &opensearchv1.Security{
+				Tls: &opensearchv1.TlsConfig{Transport: &opensearchv1.TlsConfigTransport{Generate: true}},
+			}
+			env := NewBootstrapPod(&clusterObject, nil, nil).Spec.Containers[0].Env
+			Expect(env).ToNot(ContainElement(disabledEnv[0]))
+			Expect(env).ToNot(ContainElement(disabledEnv[1]))
+		})
+
+		It("should let bootstrap env override the security plugin disable variables", func() {
+			clusterObject := ClusterDescWithAdditionalConfigs(nil, []corev1.EnvVar{
+				{Name: "DISABLE_SECURITY_PLUGIN", Value: "false"},
+			})
+			env := NewBootstrapPod(&clusterObject, nil, nil).Spec.Containers[0].Env
+
+			operatorIdx, userIdx := -1, -1
+			for i, e := range env {
+				if e.Name == "DISABLE_SECURITY_PLUGIN" && e.Value == "true" {
+					operatorIdx = i
+				}
+				if e.Name == "DISABLE_SECURITY_PLUGIN" && e.Value == "false" {
+					userIdx = i
+				}
+			}
+			Expect(operatorIdx).To(BeNumerically(">=", 0))
+			Expect(userIdx).To(BeNumerically(">", operatorIdx))
 		})
 
 		It("should apply bootstrap pod annotations", func() {
@@ -960,6 +1125,97 @@ var _ = Describe("Builders", func() {
 		})
 	})
 
+	When("Creating a cluster without a confMgmt block", func() {
+		It("should default smartScaler to true", func() {
+			namespaceName := "confmgmt-default"
+			Expect(CreateNamespace(k8sClient, namespaceName)).Should(Succeed())
+			// A typed client always serializes confMgmt (smartScaler has no omitempty),
+			// so mimic a user manifest that omits the block entirely.
+			obj := &unstructured.Unstructured{Object: map[string]interface{}{
+				"apiVersion": "opensearch.org/v1",
+				"kind":       "OpenSearchCluster",
+				"metadata":   map[string]interface{}{"name": "no-confmgmt", "namespace": namespaceName},
+				"spec": map[string]interface{}{
+					"general":   map[string]interface{}{"version": "2.2.1", "serviceName": "no-confmgmt"},
+					"nodePools": []interface{}{map[string]interface{}{"component": "masters", "replicas": int64(1), "roles": []interface{}{"cluster_manager", "data"}}},
+				},
+			}}
+			Expect(k8sClient.Create(context.Background(), obj)).To(Succeed())
+
+			cluster := opensearchv1.OpenSearchCluster{}
+			Expect(k8sClient.Get(context.Background(), types.NamespacedName{Name: "no-confmgmt", Namespace: namespaceName}, &cluster)).To(Succeed())
+			Expect(cluster.Spec.ConfMgmt.SmartScaler).To(BeTrue())
+		})
+
+		It("should keep smartScaler true after a typed Update (finalizer write path)", func() {
+			namespaceName := "confmgmt-finalizer"
+			Expect(CreateNamespace(k8sClient, namespaceName)).Should(Succeed())
+			obj := &unstructured.Unstructured{Object: map[string]interface{}{
+				"apiVersion": "opensearch.org/v1",
+				"kind":       "OpenSearchCluster",
+				"metadata":   map[string]interface{}{"name": "confmgmt-update", "namespace": namespaceName},
+				"spec": map[string]interface{}{
+					"general":   map[string]interface{}{"version": "2.2.1", "serviceName": "confmgmt-update"},
+					"nodePools": []interface{}{map[string]interface{}{"component": "masters", "replicas": int64(1), "roles": []interface{}{"cluster_manager", "data"}}},
+				},
+			}}
+			Expect(k8sClient.Create(context.Background(), obj)).To(Succeed())
+
+			cluster := opensearchv1.OpenSearchCluster{}
+			key := types.NamespacedName{Name: "confmgmt-update", Namespace: namespaceName}
+			Expect(k8sClient.Get(context.Background(), key, &cluster)).To(Succeed())
+			Expect(cluster.Spec.ConfMgmt.SmartScaler).To(BeTrue())
+
+			// Mimic the cluster controller adding a finalizer and rewriting the object.
+			cluster.Finalizers = append(cluster.Finalizers, "Opensearch")
+			Expect(k8sClient.Update(context.Background(), &cluster)).To(Succeed())
+
+			updated := opensearchv1.OpenSearchCluster{}
+			Expect(k8sClient.Get(context.Background(), key, &updated)).To(Succeed())
+			Expect(updated.Spec.ConfMgmt.SmartScaler).To(BeTrue())
+		})
+
+		It("should keep an explicit smartScaler false", func() {
+			namespaceName := "confmgmt-explicit-false"
+			Expect(CreateNamespace(k8sClient, namespaceName)).Should(Succeed())
+			obj := &unstructured.Unstructured{Object: map[string]interface{}{
+				"apiVersion": "opensearch.org/v1",
+				"kind":       "OpenSearchCluster",
+				"metadata":   map[string]interface{}{"name": "confmgmt-false", "namespace": namespaceName},
+				"spec": map[string]interface{}{
+					"general":   map[string]interface{}{"version": "2.2.1", "serviceName": "confmgmt-false"},
+					"confMgmt":  map[string]interface{}{"smartScaler": false},
+					"nodePools": []interface{}{map[string]interface{}{"component": "masters", "replicas": int64(1), "roles": []interface{}{"cluster_manager", "data"}}},
+				},
+			}}
+			Expect(k8sClient.Create(context.Background(), obj)).To(Succeed())
+
+			cluster := opensearchv1.OpenSearchCluster{}
+			Expect(k8sClient.Get(context.Background(), types.NamespacedName{Name: "confmgmt-false", Namespace: namespaceName}, &cluster)).To(Succeed())
+			Expect(cluster.Spec.ConfMgmt.SmartScaler).To(BeFalse())
+		})
+
+		It("should default smartScaler when confMgmt is an empty object", func() {
+			namespaceName := "confmgmt-empty-object"
+			Expect(CreateNamespace(k8sClient, namespaceName)).Should(Succeed())
+			obj := &unstructured.Unstructured{Object: map[string]interface{}{
+				"apiVersion": "opensearch.org/v1",
+				"kind":       "OpenSearchCluster",
+				"metadata":   map[string]interface{}{"name": "confmgmt-empty", "namespace": namespaceName},
+				"spec": map[string]interface{}{
+					"general":   map[string]interface{}{"version": "2.2.1", "serviceName": "confmgmt-empty"},
+					"confMgmt":  map[string]interface{}{},
+					"nodePools": []interface{}{map[string]interface{}{"component": "masters", "replicas": int64(1), "roles": []interface{}{"cluster_manager", "data"}}},
+				},
+			}}
+			Expect(k8sClient.Create(context.Background(), obj)).To(Succeed())
+
+			cluster := opensearchv1.OpenSearchCluster{}
+			Expect(k8sClient.Get(context.Background(), types.NamespacedName{Name: "confmgmt-empty", Namespace: namespaceName}, &cluster)).To(Succeed())
+			Expect(cluster.Spec.ConfMgmt.SmartScaler).To(BeTrue())
+		})
+	})
+
 	When("Checking for AllMastersReady", func() {
 		It("should map all roles based on version", func() {
 			namespaceName := "rolemapping"
@@ -968,6 +1224,7 @@ var _ = Describe("Builders", func() {
 			clusterObject.Namespace = namespaceName
 			clusterObject.Name = "foobar"
 			clusterObject.Spec.General.ServiceName = "foobar"
+			clusterObject.Spec.General.HttpPort = 9200
 			nodePool := opensearchv1.NodePool{
 				Replicas:  3,
 				Component: "masters",
@@ -989,6 +1246,7 @@ var _ = Describe("Builders", func() {
 			clusterObject.Namespace = namespaceName
 			clusterObject.Name = "foobar-v1v2"
 			clusterObject.Spec.General.ServiceName = "foobar-v1v2"
+			clusterObject.Spec.General.HttpPort = 9200
 			nodePool := opensearchv1.NodePool{
 				Replicas:  3,
 				Component: "masters",
@@ -1010,6 +1268,7 @@ var _ = Describe("Builders", func() {
 			clusterObject.Namespace = namespaceName
 			clusterObject.Name = "foobar-v1"
 			clusterObject.Spec.General.ServiceName = "foobar-v1"
+			clusterObject.Spec.General.HttpPort = 9200
 			nodePool := opensearchv1.NodePool{
 				Replicas:  3,
 				Component: "masters",
@@ -1022,6 +1281,97 @@ var _ = Describe("Builders", func() {
 			Expect(k8sClient.Create(context.Background(), sts)).To(Not(HaveOccurred()))
 			result := AllMastersReady(context.Background(), k8sClient, &clusterObject)
 			Expect(result).To(BeFalse())
+		})
+
+		It("should return false when no cluster-manager node pool exists", func() {
+			clusterObject := ClusterDescWithVersion("3.7.0")
+			clusterObject.Namespace = "default"
+			clusterObject.Name = "no-masters"
+			clusterObject.Spec.NodePools = []opensearchv1.NodePool{{
+				Replicas:  1,
+				Component: "data",
+				Roles:     []string{"data"},
+			}}
+			Expect(AllMastersReady(context.Background(), k8sClient, &clusterObject)).To(BeFalse())
+		})
+
+		It("should return false when the STS exists but no pods are ready", func() {
+			namespaceName := "allmastersready-unready"
+			Expect(CreateNamespace(k8sClient, namespaceName)).Should(Succeed())
+			clusterObject := ClusterDescWithVersion("3.7.0")
+			clusterObject.Namespace = namespaceName
+			clusterObject.Name = "unready"
+			clusterObject.Spec.General.ServiceName = "unready"
+			clusterObject.Spec.General.HttpPort = 9200
+			nodePool := opensearchv1.NodePool{
+				Replicas:  1,
+				Component: "master",
+				Roles:     []string{"cluster_manager", "data"},
+			}
+			clusterObject.Spec.NodePools = append(clusterObject.Spec.NodePools, nodePool)
+
+			sts := NewSTSForNodePool("unready", &clusterObject, nodePool, "hash", nil, nil)
+			Expect(k8sClient.Create(context.Background(), sts)).To(Not(HaveOccurred()))
+			Expect(AllMastersReady(context.Background(), k8sClient, &clusterObject)).To(BeFalse())
+		})
+
+		It("should return true when all cluster-manager pods are ready", func() {
+			namespaceName := "allmastersready-ready"
+			Expect(CreateNamespace(k8sClient, namespaceName)).Should(Succeed())
+			clusterObject := ClusterDescWithVersion("3.7.0")
+			clusterObject.Namespace = namespaceName
+			clusterObject.Name = "ready"
+			clusterObject.Spec.General.ServiceName = "ready"
+			clusterObject.Spec.General.HttpPort = 9200
+			nodePool := opensearchv1.NodePool{
+				Replicas:  1,
+				Component: "master",
+				Roles:     []string{"cluster_manager", "data"},
+			}
+			clusterObject.Spec.NodePools = append(clusterObject.Spec.NodePools, nodePool)
+
+			sts := NewSTSForNodePool("ready", &clusterObject, nodePool, "hash", nil, nil)
+			Expect(k8sClient.Create(context.Background(), sts)).To(Not(HaveOccurred()))
+
+			pod := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      fmt.Sprintf("%s-0", sts.Name),
+					Namespace: namespaceName,
+					Labels: map[string]string{
+						helpers.ClusterLabel:  clusterObject.Name,
+						helpers.NodePoolLabel: nodePool.Component,
+					},
+				},
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{{
+						Name:  "opensearch",
+						Image: "opensearchproject/opensearch:3.7.0",
+					}},
+				},
+			}
+			Expect(k8sClient.Create(context.Background(), pod)).To(Not(HaveOccurred()))
+			pod.Status.Conditions = []corev1.PodCondition{{
+				Type:   corev1.PodReady,
+				Status: corev1.ConditionTrue,
+			}}
+			Expect(k8sClient.Status().Update(context.Background(), pod)).To(Succeed())
+
+			Expect(AllMastersReady(context.Background(), k8sClient, &clusterObject)).To(BeTrue())
+		})
+	})
+
+	When("Listing expected master node names", func() {
+		It("should return one pod name per replica of each cluster-manager pool", func() {
+			clusterObject := ClusterDescWithVersion("3.7.0")
+			clusterObject.Name = "names"
+			clusterObject.Spec.NodePools = []opensearchv1.NodePool{
+				{Replicas: 2, Component: "masters", Roles: []string{"cluster_manager"}},
+				{Replicas: 3, Component: "data", Roles: []string{"data"}},
+				{Replicas: 1, Component: "mixed", Roles: []string{"master", "data"}},
+			}
+			Expect(ExpectedMasterNodeNames(&clusterObject)).To(Equal([]string{
+				"names-masters-0", "names-masters-1", "names-mixed-0",
+			}))
 		})
 	})
 
@@ -1062,7 +1412,7 @@ var _ = Describe("Builders", func() {
 			sts := NewSTSForNodePool("foobar", &clusterObject, nodePool, "foobar", nil, nil)
 			Expect(sts.Spec.Template.Spec.ServiceAccountName).To(Equal(serviceAccount))
 
-			job := NewSecurityconfigUpdateJob(&clusterObject, "foobar", "foobar", "foobar", "admin-cert", "", "cmd", nil, nil)
+			job := NewSecurityconfigUpdateJob(&clusterObject, "foobar", "foobar", "foobar", "", "admin-cert", "", "cmd", nil, nil)
 			Expect(job.Spec.Template.Spec.ServiceAccountName).To(Equal(serviceAccount))
 		})
 	})
@@ -1268,6 +1618,72 @@ var _ = Describe("Builders", func() {
 		})
 	})
 
+	When("operatorClientCert is set", func() {
+		certVolume := corev1.Volume{
+			Name: "operator-client-cert",
+			VolumeSource: corev1.VolumeSource{
+				Secret: &corev1.SecretVolumeSource{SecretName: "client-cert"},
+			},
+		}
+		certMount := corev1.VolumeMount{Name: "operator-client-cert", MountPath: "/mnt/operator-client-cert"}
+		withClientCert := func(httpTls bool) opensearchv1.OpenSearchCluster {
+			clusterObject := ClusterDescWithVersion("2.7.0")
+			clusterObject.Spec.Security = &opensearchv1.Security{
+				Config: &opensearchv1.SecurityConfig{
+					OperatorClientCert: corev1.LocalObjectReference{Name: "client-cert"},
+				},
+				Tls: &opensearchv1.TlsConfig{
+					Http: &opensearchv1.TlsConfigHttp{Enabled: &httpTls},
+				},
+			}
+			return clusterObject
+		}
+		nodePool := opensearchv1.NodePool{
+			Component: "masters",
+			Roles:     []string{"cluster_manager"},
+		}
+
+		It("should mount the cert and use it instead of basic auth in default probes", func() {
+			clusterObject := withClientCert(true)
+			result := NewSTSForNodePool("foobar", &clusterObject, nodePool, "foobar", nil, nil)
+			expected := []string{"/bin/bash", "-c", "curl -k --cert /mnt/operator-client-cert/tls.crt --key /mnt/operator-client-cert/tls.key --silent --fail 'https://localhost:9200'"}
+			Expect(result.Spec.Template.Spec.Containers[0].StartupProbe.ProbeHandler.Exec.Command).To(Equal(expected))
+			Expect(result.Spec.Template.Spec.Containers[0].ReadinessProbe.ProbeHandler.Exec.Command).To(Equal(expected))
+			Expect(result.Spec.Template.Spec.Volumes).To(ContainElement(certVolume))
+			Expect(result.Spec.Template.Spec.Containers[0].VolumeMounts).To(ContainElement(certMount))
+		})
+
+		It("should keep basic auth and not mount the cert when HTTP TLS is disabled", func() {
+			clusterObject := withClientCert(false)
+			result := NewSTSForNodePool("foobar", &clusterObject, nodePool, "foobar", nil, nil)
+			expected := []string{"/bin/bash", "-c", "curl -k -u \"$(cat /mnt/admin-credentials/username):$(cat /mnt/admin-credentials/password)\" --silent --fail 'http://localhost:9200'"}
+			Expect(result.Spec.Template.Spec.Containers[0].StartupProbe.ProbeHandler.Exec.Command).To(Equal(expected))
+			Expect(result.Spec.Template.Spec.Containers[0].ReadinessProbe.ProbeHandler.Exec.Command).To(Equal(expected))
+			Expect(result.Spec.Template.Spec.Volumes).NotTo(ContainElement(certVolume))
+			Expect(result.Spec.Template.Spec.Containers[0].VolumeMounts).NotTo(ContainElement(certMount))
+		})
+
+		It("should keep a custom probe command and still mount the cert", func() {
+			clusterObject := withClientCert(true)
+			customPool := nodePool
+			customPool.Probes = &opensearchv1.ProbesConfig{
+				Startup: &opensearchv1.CommandProbeConfig{
+					Command: []string{"/bin/bash", "-c", "echo 'startup'"},
+				},
+				Readiness: &opensearchv1.CommandProbeConfig{
+					Command: []string{"/bin/bash", "-c", "echo 'ready'"},
+				},
+			}
+			result := NewSTSForNodePool("foobar", &clusterObject, customPool, "foobar", nil, nil)
+			Expect(result.Spec.Template.Spec.Containers[0].StartupProbe.ProbeHandler.Exec.Command).
+				To(Equal([]string{"/bin/bash", "-c", "echo 'startup'"}))
+			Expect(result.Spec.Template.Spec.Containers[0].ReadinessProbe.ProbeHandler.Exec.Command).
+				To(Equal([]string{"/bin/bash", "-c", "echo 'ready'"}))
+			Expect(result.Spec.Template.Spec.Volumes).To(ContainElement(certVolume))
+			Expect(result.Spec.Template.Spec.Containers[0].VolumeMounts).To(ContainElement(certMount))
+		})
+	})
+
 	When("HTTP TLS is disabled", func() {
 		It("should use http protocol in URLForCluster", func() {
 			clusterObject := ClusterDescWithVersion("2.7.0")
@@ -1428,7 +1844,7 @@ var _ = Describe("Builders", func() {
 				},
 			}
 
-			job := NewSecurityconfigUpdateJob(&clusterObject, "dummy", "dummy", "dummy", "dummy", "", "dummy", nil, nil)
+			job := NewSecurityconfigUpdateJob(&clusterObject, "dummy", "dummy", "dummy", "", "dummy", "", "dummy", nil, nil)
 			Expect(job.Spec.Template.Spec.Containers[0].Resources).To(Equal(clusterObject.Spec.Security.Config.UpdateJob.Resources))
 		})
 
@@ -1446,13 +1862,13 @@ var _ = Describe("Builders", func() {
 				},
 			}
 
-			job := NewSecurityconfigUpdateJob(&clusterObject, "dummy", "dummy", "dummy", "dummy", "", "dummy", nil, nil)
+			job := NewSecurityconfigUpdateJob(&clusterObject, "dummy", "dummy", "dummy", "", "dummy", "", "dummy", nil, nil)
 			Expect(job.Spec.Template.Spec.Containers[0].Resources).To(Equal(clusterObject.Spec.Security.Config.UpdateJob.Resources))
 		})
 
 		It("should mount admin cert as a secret volume when no separate CA secret is configured", func() {
 			clusterObject := ClusterDescWithVersion("2.2.1")
-			job := NewSecurityconfigUpdateJob(&clusterObject, "dummy", "dummy", "dummy", "admin-cert", "", "dummy", nil, nil)
+			job := NewSecurityconfigUpdateJob(&clusterObject, "dummy", "dummy", "dummy", "", "admin-cert", "", "dummy", nil, nil)
 
 			adminVolume := job.Spec.Template.Spec.Volumes[0]
 			Expect(adminVolume.Name).To(Equal("admin-cert"))
@@ -1463,7 +1879,7 @@ var _ = Describe("Builders", func() {
 
 		It("should project CA cert into admin-cert mount when configured separately", func() {
 			clusterObject := ClusterDescWithVersion("2.2.1")
-			job := NewSecurityconfigUpdateJob(&clusterObject, "dummy", "dummy", "dummy", "admin-cert", "http-ca", "dummy", nil, nil)
+			job := NewSecurityconfigUpdateJob(&clusterObject, "dummy", "dummy", "dummy", "", "admin-cert", "http-ca", "dummy", nil, nil)
 
 			adminVolume := job.Spec.Template.Spec.Volumes[0]
 			Expect(adminVolume.Name).To(Equal("admin-cert"))
@@ -1532,8 +1948,54 @@ var _ = Describe("Builders", func() {
 			clusterObject := ClusterDescWithVersion("2.2.1")
 			clusterObject.Spec.General.HostNetwork = true
 
-			job := NewSecurityconfigUpdateJob(&clusterObject, "foobar", "foobar", "foobar", "admin-cert", "", "cmd", nil, nil)
+			job := NewSecurityconfigUpdateJob(&clusterObject, "foobar", "foobar", "foobar", "", "admin-cert", "", "cmd", nil, nil)
 			Expect(job.Spec.Template.Spec.HostNetwork).To(BeTrue())
+		})
+
+		It("should leave retries of failed securityconfig update jobs to the operator and enforce a deadline", func() {
+			clusterObject := ClusterDescWithVersion("2.2.1")
+
+			job := NewSecurityconfigUpdateJob(&clusterObject, "foobar", "foobar", "foobar", "", "admin-cert", "", "cmd", nil, nil)
+			// The securityconfig reconciler re-creates a failed job with its own
+			// exponential backoff; a Job-level second pod would only re-run
+			// securityadmin.sh with the same input.
+			Expect(*job.Spec.BackoffLimit).To(Equal(int32(0)))
+			Expect(*job.Spec.ActiveDeadlineSeconds).To(Equal(int64(2400)))
+			Expect(job.Spec.Template.Spec.RestartPolicy).To(Equal(corev1.RestartPolicyNever))
+		})
+	})
+
+	When("configuring persistentVolumeClaimRetentionPolicy for the cluster", func() {
+		It("should set the retention policy on the statefulset when configured", func() {
+			clusterObject := ClusterDescWithVersion("2.2.1")
+			clusterObject.Spec.General.PersistentVolumeClaimRetentionPolicy = &appsv1.StatefulSetPersistentVolumeClaimRetentionPolicy{
+				WhenDeleted: appsv1.DeletePersistentVolumeClaimRetentionPolicyType,
+				WhenScaled:  appsv1.RetainPersistentVolumeClaimRetentionPolicyType,
+			}
+			nodePool := opensearchv1.NodePool{
+				Replicas:  3,
+				Component: "masters",
+				Roles:     []string{"cluster_manager", "data"},
+			}
+			clusterObject.Spec.NodePools = append(clusterObject.Spec.NodePools, nodePool)
+
+			sts := NewSTSForNodePool("foobar", &clusterObject, nodePool, "foobar", nil, nil)
+			Expect(sts.Spec.PersistentVolumeClaimRetentionPolicy).NotTo(BeNil())
+			Expect(sts.Spec.PersistentVolumeClaimRetentionPolicy.WhenDeleted).To(Equal(appsv1.DeletePersistentVolumeClaimRetentionPolicyType))
+			Expect(sts.Spec.PersistentVolumeClaimRetentionPolicy.WhenScaled).To(Equal(appsv1.RetainPersistentVolumeClaimRetentionPolicyType))
+		})
+
+		It("should not set the retention policy on the statefulset when not configured", func() {
+			clusterObject := ClusterDescWithVersion("2.2.1")
+			nodePool := opensearchv1.NodePool{
+				Replicas:  3,
+				Component: "masters",
+				Roles:     []string{"cluster_manager", "data"},
+			}
+			clusterObject.Spec.NodePools = append(clusterObject.Spec.NodePools, nodePool)
+
+			sts := NewSTSForNodePool("foobar", &clusterObject, nodePool, "foobar", nil, nil)
+			Expect(sts.Spec.PersistentVolumeClaimRetentionPolicy).To(BeNil())
 		})
 	})
 
@@ -1556,7 +2018,7 @@ var _ = Describe("Builders", func() {
 				},
 			}
 
-			job := NewSecurityconfigUpdateJob(&clusterObject, "dummy", "dummy", "dummy", "dummy", "", "dummy", nil, nil)
+			job := NewSecurityconfigUpdateJob(&clusterObject, "dummy", "dummy", "dummy", "", "dummy", "", "dummy", nil, nil)
 			Expect(job.Spec.Template.Spec.Tolerations).To(Equal(tolerations))
 		})
 
@@ -1573,7 +2035,7 @@ var _ = Describe("Builders", func() {
 				},
 			}
 
-			job := NewSecurityconfigUpdateJob(&clusterObject, "dummy", "dummy", "dummy", "dummy", "", "dummy", nil, nil)
+			job := NewSecurityconfigUpdateJob(&clusterObject, "dummy", "dummy", "dummy", "", "dummy", "", "dummy", nil, nil)
 			Expect(job.Spec.Template.Spec.NodeSelector).To(Equal(nodeSelector))
 		})
 
@@ -1604,7 +2066,7 @@ var _ = Describe("Builders", func() {
 				},
 			}
 
-			job := NewSecurityconfigUpdateJob(&clusterObject, "dummy", "dummy", "dummy", "dummy", "", "dummy", nil, nil)
+			job := NewSecurityconfigUpdateJob(&clusterObject, "dummy", "dummy", "dummy", "", "dummy", "", "dummy", nil, nil)
 			Expect(job.Spec.Template.Spec.Affinity).To(Equal(affinity))
 		})
 	})
@@ -1685,5 +2147,262 @@ var _ = Describe("Builders", func() {
 			pod := NewBootstrapPod(&clusterObject, nil, nil)
 			Expect(pod.Spec.HostAliases).To(Equal([]corev1.HostAlias{bootstrapHostAlias}))
 		})
+	})
+
+	When("configuring node attributes from node labels", func() {
+		clusterWithAttributes := func() opensearchv1.OpenSearchCluster {
+			clusterObject := ClusterDescWithVersion("2.2.1")
+			clusterObject.Spec.General.NodeAttributes = []opensearchv1.NodeAttribute{
+				{Name: "zone", NodeLabel: "topology.kubernetes.io/zone"},
+			}
+			return clusterObject
+		}
+
+		findContainer := func(containers []corev1.Container, name string) *corev1.Container {
+			for i := range containers {
+				if containers[i].Name == name {
+					return &containers[i]
+				}
+			}
+			return nil
+		}
+
+		It("should not touch pods when no attributes are configured", func() {
+			clusterObject := ClusterDescWithVersion("2.2.1")
+			sts := NewSTSForNodePool("foobar", &clusterObject, opensearchv1.NodePool{}, "foobar", nil, nil)
+			Expect(findContainer(sts.Spec.Template.Spec.InitContainers, nodeAttributesVolumeName)).To(BeNil())
+			for _, v := range sts.Spec.Template.Spec.Volumes {
+				Expect(v.Name).NotTo(Equal(nodeAttributesVolumeName))
+			}
+		})
+
+		It("should add the init container, shared volume and mount to the node pool STS", func() {
+			clusterObject := clusterWithAttributes()
+			sts := NewSTSForNodePool("foobar", &clusterObject, opensearchv1.NodePool{}, "foobar", nil, nil)
+
+			initContainer := findContainer(sts.Spec.Template.Spec.InitContainers, nodeAttributesVolumeName)
+			Expect(initContainer).NotTo(BeNil())
+			Expect(initContainer.Env).To(ContainElement(corev1.EnvVar{
+				Name:      "NODE_NAME",
+				ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{APIVersion: "v1", FieldPath: "spec.nodeName"}},
+			}))
+			// The init container must reference the requested label and write the
+			// matching placeholder variable, while logging the resolved mapping.
+			Expect(initContainer.Command[2]).To(ContainSubstring("topology.kubernetes.io/zone"))
+			Expect(initContainer.Command[2]).To(ContainSubstring(helpers.NodeAttributeEnvVar("zone")))
+			Expect(initContainer.Command[2]).To(ContainSubstring("node-attributes: node.attr.zone from node label topology.kubernetes.io/zone -> " + helpers.NodeAttributeEnvVar("zone")))
+
+			Expect(sts.Spec.Template.Spec.Volumes).To(ContainElement(nodeAttributesVolume()))
+			Expect(sts.Spec.Template.Spec.Containers[0].VolumeMounts).To(ContainElement(nodeAttributesVolumeMount(&clusterObject)))
+		})
+
+		It("should source the attributes file before the OpenSearch entrypoint", func() {
+			clusterObject := clusterWithAttributes()
+			sts := NewSTSForNodePool("foobar", &clusterObject, opensearchv1.NodePool{}, "foobar", nil, nil)
+			command := sts.Spec.Template.Spec.Containers[0].Command
+			Expect(command[len(command)-1]).To(ContainSubstring(". /usr/share/opensearch/config/node-attributes/attributes.env && ./opensearch-docker-entrypoint.sh"))
+		})
+
+		It("should wire the same mechanism into the bootstrap pod", func() {
+			clusterObject := clusterWithAttributes()
+			pod := NewBootstrapPod(&clusterObject, nil, nil)
+
+			Expect(findContainer(pod.Spec.InitContainers, nodeAttributesVolumeName)).NotTo(BeNil())
+			Expect(pod.Spec.Volumes).To(ContainElement(nodeAttributesVolume()))
+			command := pod.Spec.Containers[0].Command
+			Expect(command[len(command)-1]).To(ContainSubstring(". /usr/share/opensearch/config/node-attributes/attributes.env && ./opensearch-docker-entrypoint.sh"))
+		})
+
+		It("should bind the managed ServiceAccount to the shared node-attributes ClusterRole", func() {
+			clusterObject := clusterWithAttributes()
+			clusterObject.Name = "mycluster"
+			clusterObject.Namespace = "myns"
+
+			sa := NodeAttributesManagedServiceAccount(&clusterObject)
+			Expect(sa.Name).To(Equal("mycluster-node-attributes"))
+			Expect(sa.Namespace).To(Equal("myns"))
+
+			crb := NodeAttributesClusterRoleBinding(&clusterObject)
+			// Binding name is per-cluster (namespace embedded) to avoid collisions.
+			Expect(crb.Name).To(Equal("mycluster-myns-node-attributes"))
+			Expect(crb.Name).To(Equal(NodeAttributesClusterRoleBindingName(&clusterObject)))
+			// It must reference the shared, chart-managed ClusterRole, never a
+			// per-cluster one, so the operator needs no ClusterRole create rights.
+			Expect(crb.RoleRef.Kind).To(Equal("ClusterRole"))
+			Expect(crb.RoleRef.Name).To(Equal(NodeAttributesClusterRoleName))
+			Expect(NodeAttributesClusterRoleName).To(Equal("opensearch-node-attributes"))
+			Expect(crb.Subjects).To(HaveLen(1))
+			Expect(crb.Subjects[0].Kind).To(Equal("ServiceAccount"))
+			Expect(crb.Subjects[0].Name).To(Equal("mycluster-node-attributes"))
+			Expect(crb.Subjects[0].Namespace).To(Equal("myns"))
+		})
+	})
+})
+
+func networkPolicyPortValues(ports []networkingv1.NetworkPolicyPort) []int32 {
+	values := make([]int32, 0, len(ports))
+	for _, port := range ports {
+		if port.Port != nil {
+			values = append(values, port.Port.IntVal)
+		}
+	}
+	return values
+}
+
+func findIngressRule(rules []networkingv1.NetworkPolicyIngressRule, match func(networkingv1.NetworkPolicyPeer) bool) *networkingv1.NetworkPolicyIngressRule {
+	for i, rule := range rules {
+		for _, peer := range rule.From {
+			if match(peer) {
+				return &rules[i]
+			}
+		}
+	}
+	return nil
+}
+
+var _ = Describe("NetworkPolicy builder", func() {
+	clusterName := "np-cluster"
+	namespace := "np-ns"
+
+	baseCluster := func() opensearchv1.OpenSearchCluster {
+		return opensearchv1.OpenSearchCluster{
+			ObjectMeta: metav1.ObjectMeta{Name: clusterName, Namespace: namespace},
+			Spec: opensearchv1.ClusterSpec{
+				General: opensearchv1.GeneralConfig{
+					HttpPort:    9200,
+					ServiceName: clusterName,
+				},
+			},
+		}
+	}
+
+	It("should return an empty policy when the feature is disabled", func() {
+		cr := baseCluster()
+		result := NewNetworkPolicyForCR(&cr)
+		Expect(result.Name).To(Equal(clusterName + "-network-policy"))
+		Expect(result.Namespace).To(Equal(namespace))
+		Expect(result.Spec.Ingress).To(BeEmpty())
+		Expect(result.Spec.PodSelector.MatchLabels).To(BeEmpty())
+		Expect(result.Spec.PolicyTypes).To(BeEmpty())
+	})
+
+	It("should return an empty policy when the field is omitted", func() {
+		cr := opensearchv1.OpenSearchCluster{
+			ObjectMeta: metav1.ObjectMeta{Name: clusterName, Namespace: namespace},
+		}
+		result := NewNetworkPolicyForCR(&cr)
+		Expect(result.Spec.Ingress).To(BeEmpty())
+	})
+
+	It("should select cluster pods and allow intra-cluster, dashboards, and extra ingress", func() {
+		GinkgoT().Setenv(helpers.PodNamespaceEnvVariable, "operator-ns")
+		extraPeer := networkingv1.NetworkPolicyPeer{
+			NamespaceSelector: &metav1.LabelSelector{
+				MatchLabels: map[string]string{"team": "observability"},
+			},
+			PodSelector: &metav1.LabelSelector{
+				MatchLabels: map[string]string{"app": "prometheus"},
+			},
+		}
+		cr := baseCluster()
+		cr.Spec.General.HttpPort = 19200
+		cr.Spec.General.NetworkPolicy = opensearchv1.NetworkPolicyConfig{
+			Enable:       true,
+			ExtraIngress: []networkingv1.NetworkPolicyPeer{extraPeer},
+		}
+
+		result := NewNetworkPolicyForCR(&cr)
+		Expect(result.Spec.PodSelector.MatchLabels).To(HaveKeyWithValue(helpers.ClusterLabel, clusterName))
+		Expect(result.Spec.PolicyTypes).To(Equal([]networkingv1.PolicyType{networkingv1.PolicyTypeIngress}))
+		Expect(result.Spec.Ingress).To(HaveLen(5))
+
+		intra := findIngressRule(result.Spec.Ingress, func(peer networkingv1.NetworkPolicyPeer) bool {
+			return peer.PodSelector != nil && peer.PodSelector.MatchLabels[helpers.ClusterLabel] == clusterName
+		})
+		Expect(intra).NotTo(BeNil())
+		Expect(networkPolicyPortValues(intra.Ports)).To(Equal([]int32{19200, 9300, 9600, 9650}))
+
+		dashboards := findIngressRule(result.Spec.Ingress, func(peer networkingv1.NetworkPolicyPeer) bool {
+			return peer.PodSelector != nil && peer.PodSelector.MatchLabels["opensearch.cluster.dashboards"] == clusterName
+		})
+		Expect(dashboards).NotTo(BeNil())
+		Expect(networkPolicyPortValues(dashboards.Ports)).To(Equal([]int32{19200}))
+
+		operator := findIngressRule(result.Spec.Ingress, func(peer networkingv1.NetworkPolicyPeer) bool {
+			return peer.NamespaceSelector != nil && peer.NamespaceSelector.MatchLabels[corev1.LabelMetadataName] == "operator-ns"
+		})
+		Expect(operator).NotTo(BeNil())
+		Expect(networkPolicyPortValues(operator.Ports)).To(Equal([]int32{19200}))
+
+		extra := findIngressRule(result.Spec.Ingress, func(peer networkingv1.NetworkPolicyPeer) bool {
+			return peer.NamespaceSelector != nil && peer.NamespaceSelector.MatchLabels["team"] == "observability"
+		})
+		Expect(extra).NotTo(BeNil())
+		Expect(extra.From).To(Equal([]networkingv1.NetworkPolicyPeer{extraPeer}))
+		Expect(networkPolicyPortValues(extra.Ports)).To(Equal([]int32{19200, 9300, 9600, 9650}))
+	})
+
+	DescribeTable("should allow the security config update Job only on the HTTP port",
+		func(httpPort, expectedPort int32) {
+			GinkgoT().Setenv(helpers.PodNamespaceEnvVariable, "operator-ns")
+			cr := baseCluster()
+			cr.Spec.General.Version = "2.2.1"
+			cr.Spec.General.HttpPort = httpPort
+			cr.Spec.General.NetworkPolicy.Enable = true
+			cr.Spec.General.Grpc = &opensearchv1.GrpcConfig{Enable: true, Port: "9400"}
+			job := NewSecurityconfigUpdateJob(&cr, clusterName+"-securityconfig-update", namespace, "checksum", "", "admin-cert", "", "cmd", nil, nil)
+
+			result := NewNetworkPolicyForCR(&cr)
+			rule := findIngressRule(result.Spec.Ingress, func(peer networkingv1.NetworkPolicyPeer) bool {
+				return peer.PodSelector != nil && peer.PodSelector.MatchLabels[helpers.JobLabel] == job.Name
+			})
+			Expect(rule).NotTo(BeNil())
+			Expect(rule.From).To(HaveLen(1))
+			peer := rule.From[0]
+			Expect(peer.NamespaceSelector).To(BeNil())
+			Expect(peer.IPBlock).To(BeNil())
+			selector, err := metav1.LabelSelectorAsSelector(peer.PodSelector)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(selector.Matches(labels.Set(job.Spec.Template.Labels))).To(BeTrue())
+			Expect(selector.Matches(labels.Set{helpers.JobLabel: "other-cluster-securityconfig-update"})).To(BeFalse())
+			Expect(selector.Matches(labels.Set{})).To(BeFalse())
+			Expect(networkPolicyPortValues(rule.Ports)).To(Equal([]int32{expectedPort}))
+			Expect(rule.Ports[0].Protocol).To(Equal(ptr.To(corev1.ProtocolTCP)))
+			Expect(rule.Ports[0].EndPort).To(BeNil())
+		},
+		Entry("with an omitted HTTP port", int32(0), int32(9200)),
+		Entry("with the default HTTP port", int32(9200), int32(9200)),
+		Entry("with a custom HTTP port", int32(19200), int32(19200)),
+	)
+
+	It("should include the gRPC port only when gRPC is enabled", func() {
+		cr := baseCluster()
+		cr.Spec.General.NetworkPolicy.Enable = true
+		result := NewNetworkPolicyForCR(&cr)
+		intra := findIngressRule(result.Spec.Ingress, func(peer networkingv1.NetworkPolicyPeer) bool {
+			return peer.PodSelector != nil && peer.PodSelector.MatchLabels[helpers.ClusterLabel] == clusterName
+		})
+		Expect(intra).NotTo(BeNil())
+		Expect(networkPolicyPortValues(intra.Ports)).NotTo(ContainElement(int32(9400)))
+
+		cr.Spec.General.Grpc = &opensearchv1.GrpcConfig{Enable: true, Port: "9400-9500"}
+		result = NewNetworkPolicyForCR(&cr)
+		intra = findIngressRule(result.Spec.Ingress, func(peer networkingv1.NetworkPolicyPeer) bool {
+			return peer.PodSelector != nil && peer.PodSelector.MatchLabels[helpers.ClusterLabel] == clusterName
+		})
+		Expect(intra).NotTo(BeNil())
+		Expect(networkPolicyPortValues(intra.Ports)).To(Equal([]int32{9200, 9300, 9600, 9650, 9400}))
+	})
+
+	It("should skip the operator rule when the operator namespace cannot be determined", func() {
+		GinkgoT().Setenv(helpers.PodNamespaceEnvVariable, "")
+		cr := baseCluster()
+		cr.Spec.General.NetworkPolicy.Enable = true
+		result := NewNetworkPolicyForCR(&cr)
+		Expect(result.Spec.Ingress).To(HaveLen(3))
+		operator := findIngressRule(result.Spec.Ingress, func(peer networkingv1.NetworkPolicyPeer) bool {
+			return peer.NamespaceSelector != nil
+		})
+		Expect(operator).To(BeNil())
 	})
 })

@@ -76,6 +76,53 @@ var _ = Describe("Configuration Controller", func() {
 		})
 	})
 
+	Context("When TLS certificates have been renewed", func() {
+		It("should change the node pool config hash so that pods are restarted", func() {
+			buildSpec := func() opensearchv1.OpenSearchCluster {
+				return opensearchv1.OpenSearchCluster{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      clusterName,
+						Namespace: clusterName,
+						UID:       "dummyuid",
+					},
+					Spec: opensearchv1.ClusterSpec{
+						General:   opensearchv1.GeneralConfig{},
+						NodePools: []opensearchv1.NodePool{{Component: "test", Roles: []string{"master", "data"}}},
+					},
+				}
+			}
+
+			reconcileHash := func(certHashData []string) string {
+				mockClient := k8s.NewMockK8sClient(GinkgoT())
+				mockClient.EXPECT().Scheme().Return(scheme.Scheme)
+				mockClient.EXPECT().Context().Return(context.Background())
+				mockClient.On("CreateConfigMap", mock.Anything).Return(&ctrl.Result{}, nil)
+
+				spec := buildSpec()
+				reconcilerContext := NewReconcilerContext(&helpers.MockEventRecorder{}, &spec, spec.Spec.NodePools)
+				reconcilerContext.CertHashData = certHashData
+				underTest := newConfigurationReconciler(
+					mockClient,
+					&helpers.MockEventRecorder{},
+					&reconcilerContext,
+					&spec,
+				)
+				reconcilerContext.AddConfig("foo", "bar")
+				_, err := underTest.Reconcile()
+				Expect(err).ToNot(HaveOccurred())
+
+				found, hash := reconcilerContext.fetchNodePoolHash("test")
+				Expect(found).To(BeTrue())
+				return hash.ConfigHash
+			}
+
+			hashWithoutRenewal := reconcileHash(nil)
+			hashWithRenewal := reconcileHash([]string{"transport-certs:2027-01-01T00:00:00Z"})
+			Expect(hashWithoutRenewal).ToNot(BeEmpty())
+			Expect(hashWithRenewal).ToNot(Equal(hashWithoutRenewal))
+		})
+	})
+
 	Context("When Reconciling the configuration controller with some configuration snippets", func() {
 		It("should create a configmap ", func() {
 			mockClient := k8s.NewMockK8sClient(GinkgoT())
@@ -131,6 +178,55 @@ var _ = Describe("Configuration Controller", func() {
 			Expect(strings.Contains(data, "foo:") || strings.Contains(data, "foo :")).To(BeTrue())
 			Expect(strings.Contains(data, "bar:") || strings.Contains(data, "bar :")).To(BeTrue())
 			Expect(strings.Contains(data, "baz")).To(BeTrue())
+		})
+	})
+
+	Context("When Reconciling with transport TLS enabled but HTTP TLS disabled", func() {
+		It("should configure the security plugin instead of disabling it", func() {
+			mockClient := k8s.NewMockK8sClient(GinkgoT())
+
+			httpTlsDisabled := false
+			spec := opensearchv1.OpenSearchCluster{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      clusterName,
+					Namespace: clusterName,
+					UID:       "dummyuid",
+				},
+				Spec: opensearchv1.ClusterSpec{
+					General: opensearchv1.GeneralConfig{Version: "2.19.4"},
+					Security: &opensearchv1.Security{
+						Tls: &opensearchv1.TlsConfig{
+							Transport: &opensearchv1.TlsConfigTransport{Generate: true},
+							Http:      &opensearchv1.TlsConfigHttp{Enabled: &httpTlsDisabled},
+						},
+					},
+					NodePools: []opensearchv1.NodePool{
+						{
+							Component: "test",
+							Roles:     []string{"master", "data"},
+						},
+					},
+				},
+			}
+
+			mockClient.EXPECT().Scheme().Return(scheme.Scheme)
+			mockClient.EXPECT().Context().Return(context.Background())
+			mockClient.On("CreateConfigMap", mock.Anything).Return(&ctrl.Result{}, nil)
+
+			reconcilerContext := NewReconcilerContext(&helpers.MockEventRecorder{}, &spec, spec.Spec.NodePools)
+			reconcilerContext.AddConfig("foo", "bar")
+
+			underTest := newConfigurationReconciler(
+				mockClient,
+				&helpers.MockEventRecorder{},
+				&reconcilerContext,
+				&spec,
+			)
+			_, err := underTest.Reconcile()
+			Expect(err).ToNot(HaveOccurred())
+
+			Expect(reconcilerContext.OpenSearchConfig).ToNot(HaveKey("plugins.security.disabled"))
+			Expect(reconcilerContext.OpenSearchConfig).To(HaveKeyWithValue("plugins.security.audit.type", "internal_opensearch"))
 		})
 	})
 
@@ -252,6 +348,110 @@ var _ = Describe("Configuration Controller", func() {
 			Expect(exists).To(BeTrue())
 			Expect(strings.Contains(data, "general.config:")).To(BeTrue())
 			Expect(strings.Contains(data, "general-value")).To(BeTrue())
+			Expect(data).ToNot(ContainSubstring("plugins.security.disabled"))
+		})
+
+		It("should not write plugins.security.* settings when security is not configured", func() {
+			mockClient := k8s.NewMockK8sClient(GinkgoT())
+
+			spec := opensearchv1.OpenSearchCluster{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      clusterName,
+					Namespace: clusterName,
+					UID:       "dummyuid",
+				},
+				Spec: opensearchv1.ClusterSpec{
+					General: opensearchv1.GeneralConfig{
+						AdditionalConfig: map[string]string{
+							"general.config": "general-value",
+						},
+					},
+					NodePools: []opensearchv1.NodePool{
+						{
+							Component: "test",
+							Roles:     []string{"master", "data"},
+						},
+					},
+				},
+			}
+
+			mockClient.EXPECT().Scheme().Return(scheme.Scheme)
+			mockClient.EXPECT().Context().Return(context.Background())
+			var createdConfigMap *corev1.ConfigMap
+			mockClient.On("CreateConfigMap", mock.Anything).
+				Return(func(cm *corev1.ConfigMap) (*ctrl.Result, error) {
+					createdConfigMap = cm
+					return &ctrl.Result{}, nil
+				})
+
+			reconcilerContext := NewReconcilerContext(&helpers.MockEventRecorder{}, &spec, spec.Spec.NodePools)
+
+			underTest := newConfigurationReconciler(
+				mockClient,
+				&helpers.MockEventRecorder{},
+				&reconcilerContext,
+				&spec,
+			)
+			_, err := underTest.Reconcile()
+			Expect(err).ToNot(HaveOccurred())
+
+			Expect(createdConfigMap).ToNot(BeNil())
+			Expect(createdConfigMap.Data["opensearch.yml"]).ToNot(ContainSubstring("plugins.security"))
+			for key := range reconcilerContext.OpenSearchConfig {
+				Expect(key).ToNot(HavePrefix("plugins.security."))
+			}
+		})
+	})
+
+	Context("When Reconciling with General.NodeAttributes", func() {
+		It("should add node.attr.* settings backed by env var placeholders", func() {
+			mockClient := k8s.NewMockK8sClient(GinkgoT())
+
+			spec := opensearchv1.OpenSearchCluster{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      clusterName,
+					Namespace: clusterName,
+					UID:       "dummyuid",
+				},
+				Spec: opensearchv1.ClusterSpec{
+					General: opensearchv1.GeneralConfig{
+						NodeAttributes: []opensearchv1.NodeAttribute{
+							{Name: "zone", NodeLabel: "topology.kubernetes.io/zone"},
+						},
+					},
+					NodePools: []opensearchv1.NodePool{
+						{
+							Component: "test",
+							Roles:     []string{"master", "data"},
+						},
+					},
+				},
+			}
+
+			mockClient.EXPECT().Scheme().Return(scheme.Scheme)
+			mockClient.EXPECT().Context().Return(context.Background())
+			var createdConfigMap *corev1.ConfigMap
+			mockClient.On("CreateConfigMap", mock.Anything).
+				Return(func(cm *corev1.ConfigMap) (*ctrl.Result, error) {
+					createdConfigMap = cm
+					return &ctrl.Result{}, nil
+				})
+
+			reconcilerContext := NewReconcilerContext(&helpers.MockEventRecorder{}, &spec, spec.Spec.NodePools)
+
+			underTest := newConfigurationReconciler(
+				mockClient,
+				&helpers.MockEventRecorder{},
+				&reconcilerContext,
+				&spec,
+			)
+			_, err := underTest.Reconcile()
+			Expect(err).ToNot(HaveOccurred())
+
+			Expect(createdConfigMap).ToNot(BeNil())
+			data := createdConfigMap.Data["opensearch.yml"]
+			Expect(data).To(ContainSubstring("node.attr.zone:"))
+			Expect(data).To(ContainSubstring("${" + helpers.NodeAttributeEnvVar("zone") + "}"))
 		})
 	})
 

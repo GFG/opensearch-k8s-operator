@@ -2,9 +2,12 @@ package reconcilers
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net/http"
 	"reflect"
 	"strings"
+	"time"
 
 	"github.com/opensearch-project/opensearch-k8s-operator/opensearch-operator/pkg/patch"
 	"github.com/opensearch-project/opensearch-k8s-operator/opensearch-operator/pkg/reconcilers/k8s"
@@ -13,6 +16,7 @@ import (
 
 	"github.com/go-logr/logr"
 	opensearchv1 "github.com/opensearch-project/opensearch-k8s-operator/opensearch-operator/api/opensearch.org/v1"
+	"github.com/opensearch-project/opensearch-k8s-operator/opensearch-operator/opensearch-gateway/services"
 	"github.com/opensearch-project/opensearch-k8s-operator/opensearch-operator/pkg/builders"
 	"github.com/opensearch-project/opensearch-k8s-operator/opensearch-operator/pkg/helpers"
 	"github.com/opensearch-project/opensearch-k8s-operator/opensearch-operator/pkg/reconciler"
@@ -20,6 +24,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/client-go/tools/record"
@@ -31,12 +36,15 @@ import (
 const clusterReconcilerName = "cluster"
 
 type ClusterReconciler struct {
-	client            k8s.K8sClient
-	ctx               context.Context
-	recorder          record.EventRecorder
-	reconcilerContext *ReconcilerContext
-	instance          *opensearchv1.OpenSearchCluster
-	logger            logr.Logger
+	client                           k8s.K8sClient
+	ctx                              context.Context
+	recorder                         record.EventRecorder
+	reconcilerContext                *ReconcilerContext
+	instance                         *opensearchv1.OpenSearchCluster
+	logger                           logr.Logger
+	nodeAttributesClusterRoleName    string
+	skipClusterRoleBindingManagement bool
+	osClientTransport                http.RoundTripper
 }
 
 func NewClusterReconciler(
@@ -53,15 +61,99 @@ func NewClusterReconciler(
 			reconciler.WithPatchCalculateOptions(patch.IgnoreVolumeClaimTemplateTypeMetaAndStatus(), patch.IgnoreStatusFields()),
 			reconciler.WithLog(log.FromContext(ctx).WithValues("reconciler", clusterReconcilerName)),
 		)...),
-		ctx:               ctx,
-		recorder:          recorder,
-		reconcilerContext: reconcilerContext,
-		instance:          instance,
-		logger:            log.FromContext(ctx),
+		ctx:                           ctx,
+		recorder:                      recorder,
+		reconcilerContext:             reconcilerContext,
+		instance:                      instance,
+		logger:                        log.FromContext(ctx),
+		nodeAttributesClusterRoleName: builders.NodeAttributesClusterRoleName,
 	}
 }
 
 func (r *ClusterReconciler) Name() string { return clusterReconcilerName }
+
+// DisableClusterRoleBindingManagement prevents this reconciler from creating or
+// deleting cluster-scoped RBAC. It is used by namespace-scoped installs that
+// intentionally run without ClusterRoleBinding permissions.
+func (r *ClusterReconciler) DisableClusterRoleBindingManagement() {
+	r.skipClusterRoleBindingManagement = true
+}
+
+func (r *ClusterReconciler) SetNodeAttributesClusterRoleName(name string) {
+	if name != "" {
+		r.nodeAttributesClusterRoleName = name
+	}
+}
+
+// SetOSClientTransport overrides the OpenSearch HTTP transport. Tests use this
+// so voting-config calls in removeBootstrapPod hit httpmock instead of the network.
+func (r *ClusterReconciler) SetOSClientTransport(transport http.RoundTripper) {
+	r.osClientTransport = transport
+}
+
+func (r *ClusterReconciler) getNodeAttributesClusterRoleName() string {
+	if r.nodeAttributesClusterRoleName == "" {
+		return builders.NodeAttributesClusterRoleName
+	}
+	return r.nodeAttributesClusterRoleName
+}
+
+func (r *ClusterReconciler) canManageClusterRoleBindings() bool {
+	return !r.skipClusterRoleBindingManagement
+}
+
+// reconcileServiceMonitor creates or removes the prometheus-operator
+// ServiceMonitor. A missing ServiceMonitor CRD is tolerated in both
+// directions so that it never blocks the rest of the reconcile chain
+// (e.g. the dashboards deployment, see #746).
+func (r *ClusterReconciler) reconcileServiceMonitor(result *reconciler.CombinedResult) {
+	serviceMonitor := builders.NewServiceMonitor(r.instance)
+	if r.instance.Spec.General.Monitoring.Enable {
+		result.CombineErr(ctrl.SetControllerReference(r.instance, serviceMonitor, r.client.Scheme()))
+		res, err := r.client.ReconcileResource(serviceMonitor, reconciler.StatePresent)
+		if err != nil && isServiceMonitorCRDMissing(err) {
+			r.logger.Info("ServiceMonitor CRD not found, skipping ServiceMonitor creation. Install the prometheus-operator CRDs to enable monitoring")
+			if r.recorder != nil {
+				r.recorder.Event(r.instance, "Warning", "Monitoring", "ServiceMonitor CRD not installed, skipping ServiceMonitor creation")
+			}
+			return
+		}
+		result.Combine(res, err)
+	} else {
+		res, err := r.client.ReconcileResource(serviceMonitor, reconciler.StateAbsent)
+		if err != nil && isServiceMonitorCRDMissing(err) {
+			r.logger.Info("ServiceMonitor crd not found, skipping deletion")
+			return
+		}
+		result.Combine(res, err)
+	}
+}
+
+// reconcileNetworkPolicy creates or removes the ingress-only NetworkPolicy.
+// The feature is opt-in; when disabled only a policy controlled by this cluster is deleted.
+func (r *ClusterReconciler) reconcileNetworkPolicy(result *reconciler.CombinedResult) {
+	networkPolicy := builders.NewNetworkPolicyForCR(r.instance)
+	if r.instance.Spec.General.NetworkPolicy.Enable {
+		result.CombineErr(ctrl.SetControllerReference(r.instance, networkPolicy, r.client.Scheme()))
+		result.Combine(r.client.ReconcileResource(networkPolicy, reconciler.StatePresent))
+		return
+	}
+	result.CombineErr(r.client.DeleteNetworkPolicyIfControlledBy(networkPolicy.Name, networkPolicy.Namespace, r.instance))
+}
+
+// isServiceMonitorCRDMissing reports whether err indicates that the
+// prometheus-operator ServiceMonitor CRD is not installed in the cluster.
+func isServiceMonitorCRDMissing(err error) bool {
+	if err == nil {
+		return false
+	}
+	var noMatch *apimeta.NoKindMatchError
+	if errors.As(err, &noMatch) {
+		return true
+	}
+	return strings.Contains(err.Error(), "no matches for kind \"ServiceMonitor\"") ||
+		strings.Contains(err.Error(), "unable to retrieve the complete list of server APIs: monitoring.coreos.com/v1")
+}
 
 func (r *ClusterReconciler) Reconcile() (ctrl.Result, error) {
 	// lg := log.FromContext(r.ctx)
@@ -71,25 +163,8 @@ func (r *ClusterReconciler) Reconcile() (ctrl.Result, error) {
 		return ctrl.Result{}, err
 	}
 
-	if r.instance.Spec.General.Monitoring.Enable {
-		serviceMonitor := builders.NewServiceMonitor(r.instance)
-		result.CombineErr(ctrl.SetControllerReference(r.instance, serviceMonitor, r.client.Scheme()))
-		result.Combine(r.client.ReconcileResource(serviceMonitor, reconciler.StatePresent))
-
-	} else {
-		serviceMonitor := builders.NewServiceMonitor(r.instance)
-		res, err := r.client.ReconcileResource(serviceMonitor, reconciler.StateAbsent)
-		if err != nil {
-			if strings.Contains(err.Error(), "unable to retrieve the complete list of server APIs: monitoring.coreos.com/v1") {
-				r.logger.Info("ServiceMonitor crd not found, skipping deletion")
-			} else {
-				result.Combine(res, err)
-			}
-		} else {
-			result.Combine(res, err)
-		}
-
-	}
+	r.reconcileServiceMonitor(&result)
+	r.reconcileNetworkPolicy(&result)
 	clusterService := builders.NewServiceForCR(r.instance)
 	result.CombineErr(ctrl.SetControllerReference(r.instance, clusterService, r.client.Scheme()))
 	result.Combine(r.client.ReconcileResource(clusterService, reconciler.StatePresent))
@@ -114,20 +189,22 @@ func (r *ClusterReconciler) Reconcile() (ctrl.Result, error) {
 	result.CombineErr(ctrl.SetControllerReference(r.instance, passwordSecret, r.client.Scheme()))
 	result.Combine(r.client.ReconcileResource(passwordSecret, reconciler.StatePresent))
 
+	if !r.reconcileNodeAttributesRBAC(&result) {
+		return result.Result, result.Err
+	}
+
 	// Create bootstrap PVC for persistent storage
 	bootstrapPVC := builders.NewBootstrapPVC(r.instance)
 	result.CombineErr(ctrl.SetControllerReference(r.instance, bootstrapPVC, r.client.Scheme()))
-	if r.instance.Status.Initialized {
-		result.Combine(r.client.ReconcileResource(bootstrapPVC, reconciler.StateAbsent))
-	} else {
-		result.Combine(r.client.ReconcileResource(bootstrapPVC, reconciler.StatePresent))
-	}
 
 	bootstrapPod := builders.NewBootstrapPod(r.instance, r.reconcilerContext.Volumes, r.reconcilerContext.VolumeMounts)
 	result.CombineErr(ctrl.SetControllerReference(r.instance, bootstrapPod, r.client.Scheme()))
 	if r.instance.Status.Initialized {
-		result.Combine(r.client.ReconcileResource(bootstrapPod, reconciler.StateAbsent))
+		// Exclude bootstrap from voting before deletion so small master pools do not lose quorum.
+		result.Combine(r.removeBootstrapPod(bootstrapPod))
+		result.Combine(r.client.ReconcileResource(bootstrapPVC, reconciler.StateAbsent))
 	} else {
+		result.Combine(r.client.ReconcileResource(bootstrapPVC, reconciler.StatePresent))
 		result.Combine(r.reconcileBootstrapPod(bootstrapPod))
 	}
 
@@ -151,9 +228,6 @@ func (r *ClusterReconciler) Reconcile() (ctrl.Result, error) {
 	if r.isEmptyDirCluster() {
 		result.Combine(r.checkForEmptyDirRecovery())
 	}
-
-	// Update the CR status to reflect the current OpenSearch health and nodes
-	result.CombineErr(r.UpdateClusterStatus())
 
 	return result.Result, result.Err
 }
@@ -245,72 +319,6 @@ func (r *ClusterReconciler) reconcileNodeStatefulSet(nodePool opensearchv1.NodeP
 		}
 	}
 
-	// Detect cluster failure and initiate parallel recovery
-	if helpers.ParallelRecoveryMode() &&
-		(nodePool.Persistence == nil || nodePool.Persistence.PVC != nil) {
-		// This logic only works if the STS uses PVCs
-		// First check if the STS already has a readable status (CurrentRevision == "" indicates the STS is newly created and the controller has not yet updated the status properly)
-		if existing.Status.CurrentRevision == "" {
-			new, err := helpers.WaitForSTSStatus(r.ctx, r.client, &existing)
-			if err != nil {
-				return &ctrl.Result{Requeue: true}, err
-			}
-			existing = *new
-		}
-		readyReplicas, err := helpers.ReadyReplicasForNodePool(r.client, r.instance, &nodePool)
-		if err != nil {
-			return result, err
-		}
-		existing.Status.ReadyReplicas = readyReplicas
-		// Check number of PVCs for nodepool
-		pvcCount, err := helpers.CountPVCsForNodePool(r.client, r.instance, &nodePool)
-		if err != nil {
-			r.logger.Error(err, "Failed to determine PVC count. Continuing on normally")
-		} else {
-			// A failure is assumed if n PVCs exist but less than n-1 pods (one missing pod is allowed for rolling restart purposes)
-			// We can assume the cluster is in a failure state and cannot recover on its own
-			if !helpers.IsUpgradeInProgress(r.instance.Status) &&
-				pvcCount >= int(nodePool.Replicas) && existing.Status.ReadyReplicas < nodePool.Replicas-1 {
-				r.logger.Info(fmt.Sprintf("Detected recovery situation for nodepool %s: PVC count: %d, replicas: %d. Recreating STS with parallel mode", nodePool.Component, pvcCount, existing.Status.Replicas))
-				if existing.Spec.PodManagementPolicy != appsv1.ParallelPodManagement {
-					// Switch to Parallel to jumpstart the cluster
-					// First delete existing STS
-					if err := helpers.WaitForSTSDelete(r.ctx, r.client, &existing); err != nil {
-						r.logger.Error(err, "Failed to delete STS")
-						return result, err
-					}
-					// Recreate with PodManagementPolicy=Parallel
-					sts.Spec.PodManagementPolicy = appsv1.ParallelPodManagement
-					sts.ResourceVersion = ""
-					sts.UID = ""
-					result, err = r.client.ReconcileResource(sts, reconciler.StatePresent)
-					if err != nil {
-						r.logger.Error(err, "Failed to create STS")
-						return result, err
-					}
-					// Wait for pods to appear
-					err := helpers.WaitForSTSReplicas(r.ctx, r.client, &existing, nodePool.Replicas)
-					// Abort normal logic and requeue
-					return &ctrl.Result{Requeue: true}, err
-				}
-			} else if existing.Spec.PodManagementPolicy == appsv1.ParallelPodManagement {
-				// Only exit recovery mode if the cluster is actually healthy
-				if existing.Status.ReadyReplicas >= nodePool.Replicas-1 &&
-					existing.Status.ReadyReplicas > 0 {
-					r.logger.Info(fmt.Sprintf("Ending recovery mode for nodepool %s", nodePool.Component))
-					if err := helpers.WaitForSTSDelete(r.ctx, r.client, &existing); err != nil {
-						r.logger.Error(err, "Failed to delete STS")
-						return result, err
-					}
-					// STS will be recreated by the normal code below
-				} else {
-					// Still in recovery, just requeue
-					return &ctrl.Result{Requeue: true}, err
-				}
-			}
-		}
-	}
-
 	// Handle PodDisruptionBudget
 	result, err = r.handlePDB(&nodePool)
 	if err != nil {
@@ -352,13 +360,7 @@ func (r *ClusterReconciler) reconcileNodeStatefulSet(nodePool opensearchv1.NodeP
 	if err != nil {
 		// Check if this is an immutable field change error that requires recreation
 		if r.isImmutableFieldChangeError(err) {
-			r.logger.Info(fmt.Sprintf("Detected immutable field change error, recreating StatefulSet %s/%s", sts.Namespace, sts.Name))
-			// Delete StatefulSet with orphan (pods remain) - following maybeUpdateVolumes pattern
-			if err := r.deleteSTSWithOrphan(&existing); err != nil {
-				return &ctrl.Result{}, err
-			}
-			// Reconcile resource again to create the new StatefulSet
-			return r.client.ReconcileResource(sts, reconciler.StatePresent)
+			return r.recreateSTSForImmutableFieldChange(&existing, sts)
 		}
 		// Return other errors as-is
 		return result, err
@@ -368,7 +370,47 @@ func (r *ClusterReconciler) reconcileNodeStatefulSet(nodePool opensearchv1.NodeP
 
 func (r *ClusterReconciler) DeleteResources() (ctrl.Result, error) {
 	result := reconciler.CombinedResult{}
+	// Clean up the cluster-scoped ClusterRoleBinding created for node-attributes (it
+	// has no owner reference and won't be garbage-collected automatically). The
+	// shared ClusterRole is chart-managed and intentionally left in place.
+	if r.canManageClusterRoleBindings() {
+		result.CombineErr(r.client.DeleteClusterRoleBinding(builders.NodeAttributesClusterRoleBindingName(r.instance)))
+	}
 	return result.Result, result.Err
+}
+
+func (r *ClusterReconciler) reconcileNodeAttributesRBAC(result *reconciler.CombinedResult) bool {
+	// When nodeAttributes are enabled and no custom serviceAccount is set, create a
+	// dedicated ServiceAccount and a ClusterRoleBinding to the shared, chart-managed
+	// node-attributes ClusterRole so the init container can read node labels. The
+	// operator never creates the ClusterRole itself (it is shipped by the Helm chart
+	// and explicitly allowed via the "bind" verb), which avoids granting broad node
+	// read access or the "escalate" verb to the operator.
+	if len(r.instance.Spec.General.NodeAttributes) > 0 && r.instance.Spec.General.ServiceAccount == "" {
+		if !r.canManageClusterRoleBindings() {
+			result.CombineErr(fmt.Errorf(
+				"spec.general.nodeAttributes with a managed serviceAccount requires ClusterRoleBinding management; " +
+					"set spec.general.serviceAccount to an account that can get nodes or install the operator with cluster-scoped RBAC",
+			))
+			return false
+		}
+		sa := builders.NodeAttributesManagedServiceAccount(r.instance)
+		result.CombineErr(ctrl.SetControllerReference(r.instance, sa, r.client.Scheme()))
+		result.Combine(r.client.ReconcileResource(sa, reconciler.StatePresent))
+
+		result.CombineErr(r.client.EnsureClusterRoleBinding(
+			builders.NodeAttributesClusterRoleBindingWithRoleName(r.instance, r.getNodeAttributesClusterRoleName()),
+		))
+		return true
+	}
+
+	// Ensure they are removed when nodeAttributes are disabled or a custom SA is in use.
+	if r.canManageClusterRoleBindings() {
+		result.CombineErr(r.client.DeleteClusterRoleBinding(builders.NodeAttributesClusterRoleBindingName(r.instance)))
+	}
+	sa := builders.NodeAttributesManagedServiceAccount(r.instance)
+	result.Combine(r.client.ReconcileResource(sa, reconciler.StateAbsent))
+	return true
 }
 
 // isImmutableFieldChangeError checks if an error is due to immutable field changes in StatefulSet
@@ -417,94 +459,190 @@ func (r *ClusterReconciler) checkForEmptyDirRecovery() (*ctrl.Result, error) {
 		}
 	}
 
-	// Check at least one data node is running
-	// Check at least half of master pods are running
-	var readyDataNodes int32
-	var readyMasterNodes int32
-	var totalMasterNodes int32
+	stats, err := r.collectEmptyDirPodStats()
+	if err != nil {
+		return &ctrl.Result{Requeue: true}, err
+	}
 
+	if !emptyDirDataLossSuspected(stats) {
+		if err := r.clearEmptyDirRecoveryStatus(); err != nil {
+			return &ctrl.Result{Requeue: true}, err
+		}
+		return &ctrl.Result{}, nil
+	}
+
+	clusterName := r.instance.Name
+	clusterNamespace := r.instance.Namespace
+	annotations := map[string]string{"cluster-name": clusterName}
+	now := time.Now().UTC()
+	firstObserved, hasObservation := emptyDirRecoveryFirstObserved(r.instance.Status.ComponentsStatus)
+
+	if !hasObservation {
+		componentStatus := opensearchv1.ComponentStatus{
+			Component:   emptyDirRecoveryComponent,
+			Status:      emptyDirRecoveryStatusPending,
+			Description: now.Format(time.RFC3339),
+		}
+		err := r.client.UpdateOpenSearchClusterStatus(client.ObjectKeyFromObject(r.instance), func(instance *opensearchv1.OpenSearchCluster) {
+			instance.Status.ComponentsStatus = append(
+				removeComponentStatusesByComponent(instance.Status.ComponentsStatus, emptyDirRecoveryComponent),
+				componentStatus,
+			)
+		})
+		if err != nil {
+			lg.Error(err, "Failed to update emptyDir recovery status")
+			return &ctrl.Result{Requeue: true}, err
+		}
+		r.recorder.AnnotatedEventf(
+			r.instance,
+			annotations,
+			"Warning",
+			"EmptyDirRecovery",
+			"Detected emptyDir data loss for cluster %s/%s (pods missing or recreated with a fresh emptyDir); waiting %s before recreating cluster to avoid acting on transient failures",
+			clusterNamespace,
+			clusterName,
+			emptyDirRecoveryGracePeriod,
+		)
+		return &ctrl.Result{Requeue: true, RequeueAfter: emptyDirRecoveryGracePeriod}, nil
+	}
+
+	if now.Sub(firstObserved) < emptyDirRecoveryGracePeriod {
+		remaining := emptyDirRecoveryGracePeriod - now.Sub(firstObserved)
+		return &ctrl.Result{Requeue: true, RequeueAfter: remaining}, nil
+	}
+
+	lg.Info(fmt.Sprintf("Detected sustained emptyDir data loss for cluster %s in ns %s", clusterName, clusterNamespace))
+	lg.Info("Deleting all sts, dashboards and securityconfig job to re-create cluster")
+	r.recorder.AnnotatedEventf(
+		r.instance,
+		annotations,
+		"Warning",
+		"EmptyDirRecovery",
+		"Recreating emptyDir cluster %s/%s after data loss remained for %s",
+		clusterNamespace,
+		clusterName,
+		emptyDirRecoveryGracePeriod,
+	)
+
+	for _, nodePool := range r.instance.Spec.NodePools {
+		err := helpers.DeleteSTSForNodePool(r.ctx, r.client, nodePool, clusterName, clusterNamespace)
+		if err != nil {
+			lg.Error(err, fmt.Sprintf("Failed to delete sts for nodePool %s", nodePool.Component))
+			return &ctrl.Result{Requeue: true}, err
+		}
+	}
+
+	// Also Delete Dashboards deployment so .kibana index can be recreated when cluster is started again
+	if r.instance.Spec.Dashboards.Enable {
+		err := helpers.DeleteDashboardsDeployment(r.ctx, r.client, clusterName, clusterNamespace)
+		if err != nil {
+			lg.Error(err, "Failed to delete OSD pod")
+			return &ctrl.Result{Requeue: true}, err
+		}
+		// Dashboards deployment will be recreated normally through the reconcile cycle
+	}
+
+	err = r.client.UpdateOpenSearchClusterStatus(client.ObjectKeyFromObject(r.instance), func(instance *opensearchv1.OpenSearchCluster) {
+		instance.Status.Initialized = false
+		instance.Status.ComponentsStatus = removeComponentStatusesByComponent(instance.Status.ComponentsStatus, emptyDirRecoveryComponent)
+	})
+	if err != nil {
+		lg.Error(err, "Failed to update cluster status")
+		return &ctrl.Result{Requeue: true}, err
+	}
+
+	// Delete the job after setting initialized to false
+	// So the pod is not created with partial config commands
+	err = helpers.DeleteSecurityUpdateJob(r.client, clusterName, clusterNamespace)
+	if err != nil {
+		lg.Error(err, "Failed to delete security update job")
+		return &ctrl.Result{Requeue: true}, err
+	}
+
+	return &ctrl.Result{}, nil
+}
+
+func (r *ClusterReconciler) collectEmptyDirPodStats() (emptyDirPodStats, error) {
+	var stats emptyDirPodStats
+	var uidUpdates []opensearchv1.ComponentStatus
+	now := time.Now().UTC()
 	clusterName := r.instance.Name
 	clusterNamespace := r.instance.Namespace
 
 	for _, nodePool := range r.instance.Spec.NodePools {
-		var sts *appsv1.StatefulSet
-		var err error
-		if helpers.HasDataRole(&nodePool) || helpers.HasManagerRole(&nodePool) {
-			sts, err = helpers.GetSTSForNodePool(r.client, nodePool, clusterName, clusterNamespace)
-			if err != nil {
-				return &ctrl.Result{Requeue: true}, err
-			}
-			readyReplicas, err := helpers.ReadyReplicasForNodePool(r.client, r.instance, &nodePool)
-			if err != nil {
-				return &ctrl.Result{Requeue: true}, err
-			}
-			sts.Status.ReadyReplicas = readyReplicas
+		if !helpers.HasDataRole(&nodePool) && !helpers.HasManagerRole(&nodePool) {
+			continue
 		}
 
+		sts, err := helpers.GetSTSForNodePool(r.client, nodePool, clusterName, clusterNamespace)
+		if err != nil {
+			return emptyDirPodStats{}, err
+		}
+
+		pods, err := helpers.ListPodsForNodePool(r.client, r.instance, &nodePool)
+		if err != nil {
+			return emptyDirPodStats{}, err
+		}
+
+		existingPods, poolUIDUpdates := classifyEmptyDirPods(pods, r.instance.Status.ComponentsStatus, now)
+		uidUpdates = append(uidUpdates, poolUIDUpdates...)
+
 		if helpers.HasDataRole(&nodePool) {
-			readyDataNodes += sts.Status.ReadyReplicas
+			stats.totalDataPods += *sts.Spec.Replicas
+			stats.existingDataPods += int32(existingPods)
 		}
 
 		if helpers.HasManagerRole(&nodePool) {
-			totalMasterNodes += *sts.Spec.Replicas
-			readyMasterNodes += sts.Status.ReadyReplicas
+			stats.totalMasterPods += *sts.Spec.Replicas
+			stats.existingMasterPods += int32(existingPods)
 		}
 	}
 
-	// If the failure condition is met,
-	// Delete all the sts so that everything will be created
-	// Then delete the securityconfig job and set cluster initialized to false
-	// This will cause the bootstrap pod to run again and security indices to be initialized again
-	if readyDataNodes == 0 || readyMasterNodes < (totalMasterNodes+1)/2 {
-		lg.Info(fmt.Sprintf("Detected failure for cluster with emptyDir %s in ns %s", clusterName, clusterNamespace))
-		lg.Info("Deleting all sts, dashboards and securityconfig job to re-create cluster")
-		for _, nodePool := range r.instance.Spec.NodePools {
-			err := helpers.DeleteSTSForNodePool(r.ctx, r.client, nodePool, clusterName, clusterNamespace)
-			if err != nil {
-				lg.Error(err, fmt.Sprintf("Failed to delete sts for nodePool %s", nodePool.Component))
-				return &ctrl.Result{Requeue: true}, err
-			}
-		}
-
-		// Also Delete Dashboards deployment so .kibana index can be recreated when cluster is started again
-		if r.instance.Spec.Dashboards.Enable {
-			err := helpers.DeleteDashboardsDeployment(r.ctx, r.client, clusterName, clusterNamespace)
-			if err != nil {
-				lg.Error(err, "Failed to delete OSD pod")
-				return &ctrl.Result{Requeue: true}, err
-			}
-			// Dashboards deployment will be recreated normally through the reconcile cycle
-		}
-
-		err := r.client.UpdateOpenSearchClusterStatus(client.ObjectKeyFromObject(r.instance), func(instance *opensearchv1.OpenSearchCluster) {
-			instance.Status.Initialized = false
-		})
-		if err != nil {
-			lg.Error(err, "Failed to update cluster status")
-			return &ctrl.Result{Requeue: true}, err
-		}
-
-		// Delete the job after setting initialized to false
-		// So the pod is not created with partial config commands
-		err = helpers.DeleteSecurityUpdateJob(r.client, clusterName, clusterNamespace)
-		if err != nil {
-			lg.Error(err, "Failed to delete security update job")
-			return &ctrl.Result{Requeue: true}, err
+	if len(uidUpdates) > 0 {
+		if err := r.persistEmptyDirPodUIDs(uidUpdates); err != nil {
+			return emptyDirPodStats{}, err
 		}
 	}
 
-	return &ctrl.Result{}, nil
+	return stats, nil
+}
+
+// persistEmptyDirPodUIDs records the last known-good UID for pods that are currently
+// Ready, so a later reconcile can tell a recreated pod (new UID, fresh emptyDir) apart
+// from the same pod merely flapping ready/not-ready.
+func (r *ClusterReconciler) persistEmptyDirPodUIDs(updates []opensearchv1.ComponentStatus) error {
+	return r.client.UpdateOpenSearchClusterStatus(client.ObjectKeyFromObject(r.instance), func(instance *opensearchv1.OpenSearchCluster) {
+		for _, update := range updates {
+			instance.Status.ComponentsStatus = upsertComponentStatus(instance.Status.ComponentsStatus, update)
+		}
+	})
+}
+
+func (r *ClusterReconciler) clearEmptyDirRecoveryStatus() error {
+	currentStatus := opensearchv1.ComponentStatus{Component: emptyDirRecoveryComponent}
+	_, found := helpers.FindFirstPartial(r.instance.Status.ComponentsStatus, currentStatus, helpers.GetByComponent)
+	if !found {
+		return nil
+	}
+
+	return r.client.UpdateOpenSearchClusterStatus(client.ObjectKeyFromObject(r.instance), func(instance *opensearchv1.OpenSearchCluster) {
+		instance.Status.ComponentsStatus = removeComponentStatusesByComponent(instance.Status.ComponentsStatus, emptyDirRecoveryComponent)
+	})
 }
 
 func (r *ClusterReconciler) handlePDB(nodePool *opensearchv1.NodePool) (*ctrl.Result, error) {
 	pdb := policyv1.PodDisruptionBudget{}
 
 	if nodePool.Pdb != nil && nodePool.Pdb.Enable {
-		// Check if provided parameters are valid
+		// Check if provided parameters are valid. Invalid PDB config is a
+		// permanent spec error — skip PDB creation and continue so scaler /
+		// upgrade / restart are not blocked indefinitely.
 		if (nodePool.Pdb.MinAvailable != nil && nodePool.Pdb.MaxUnavailable != nil) || (nodePool.Pdb.MinAvailable == nil && nodePool.Pdb.MaxUnavailable == nil) {
-			r.logger.Info("Please provide only one parameter (minAvailable OR maxUnavailable) in order to configure a PodDisruptionBudget")
-			return &ctrl.Result{}, fmt.Errorf("please provide only one parameter (minAvailable OR maxUnavailable) in order to configure a PodDisruptionBudget")
-
+			msg := "please provide only one parameter (minAvailable OR maxUnavailable) in order to configure a PodDisruptionBudget"
+			r.logger.Info(msg, "nodePool", nodePool.Component)
+			annotations := map[string]string{"cluster-name": r.instance.GetName()}
+			r.recorder.AnnotatedEventf(r.instance, annotations, "Warning", "PDB", "%s (nodePool %s)", msg, nodePool.Component)
+			return &ctrl.Result{}, nil
 		}
 		pdb = helpers.ComposePDB(r.instance, nodePool)
 		if err := ctrl.SetControllerReference(r.instance, &pdb, r.client.Scheme()); err != nil {
@@ -547,7 +685,7 @@ func (r *ClusterReconciler) maybeUpdateVolumes(existing *appsv1.StatefulSet, nod
 		return nil
 	}
 
-	r.logger.Info("Disk sizes differ for nodePool %s, Current: %s, Desired: %s", nodePool.Component, existingDisk.String(), nodePoolDiskSize.String())
+	r.logger.Info("Disk sizes differ for nodePool", "nodePool", nodePool.Component, "current", existingDisk.String(), "desired", nodePoolDiskSize.String())
 	annotations := map[string]string{"cluster-name": r.instance.GetName()}
 	r.recorder.AnnotatedEventf(r.instance, annotations, "Normal", "PVC", "Starting to resize PVC %s/%s from %s to  %s ", existing.Namespace, existing.Name, existingDisk.String(), nodePoolDiskSize.String())
 	// To update the PVCs we need to temporarily delete the StatefulSet while allowing the pods to continue to run
@@ -574,6 +712,56 @@ func (r *ClusterReconciler) maybeUpdateVolumes(existing *appsv1.StatefulSet, nod
 		}
 	}
 	return nil
+}
+
+// recreateSTSForImmutableFieldChange deletes the existing StatefulSet while orphaning its pods and
+// creates the desired one in its place. A Warning event is emitted only after both steps succeed.
+// When the pod template changed, adopted pods keep their old controller-revision-hash. The rolling
+// restart reconciler then restarts each of them once, unless an OpenSearch version upgrade is
+// already in progress, in which case the upgrade reconciler restarts them.
+func (r *ClusterReconciler) recreateSTSForImmutableFieldChange(existing *appsv1.StatefulSet, sts *appsv1.StatefulSet) (*ctrl.Result, error) {
+	r.logger.Info(fmt.Sprintf("Detected immutable field change error, recreating StatefulSet %s/%s", sts.Namespace, sts.Name))
+	// Delete StatefulSet with orphan (pods remain) - following maybeUpdateVolumes pattern
+	if err := r.deleteSTSWithOrphan(existing); err != nil {
+		return &ctrl.Result{}, err
+	}
+	// Reconcile resource again to create the new StatefulSet
+	result, err := r.client.ReconcileResource(sts, reconciler.StatePresent)
+	if err != nil {
+		return result, err
+	}
+	if r.recorder != nil {
+		annotations := map[string]string{"cluster-name": r.instance.GetName()}
+		r.recorder.AnnotatedEventf(r.instance, annotations, "Warning", "StatefulSetRecreated",
+			"%s", r.statefulSetRecreatedMessage(existing, sts))
+	}
+	return result, nil
+}
+
+func (r *ClusterReconciler) statefulSetRecreatedMessage(existing, sts *appsv1.StatefulSet) string {
+	reason := "an immutable field changed"
+	if !reflect.DeepEqual(statefulSetSelectorLabels(existing), statefulSetSelectorLabels(sts)) {
+		reason = "its selector changed (a StatefulSet created by operator 2.x is being adopted after the API group migration)"
+	}
+	message := fmt.Sprintf("StatefulSet %s/%s recreated because %s", sts.Namespace, sts.Name, reason)
+	if reflect.DeepEqual(existing.Spec.Template, sts.Spec.Template) {
+		return message
+	}
+	if r.openSearchUpgradeInProgress() {
+		return message + "; its pods will be restarted by the in-progress OpenSearch version upgrade"
+	}
+	return message + "; its pods will be rolling-restarted once to pick up the new pod template"
+}
+
+func statefulSetSelectorLabels(sts *appsv1.StatefulSet) map[string]string {
+	if sts == nil || sts.Spec.Selector == nil {
+		return nil
+	}
+	return sts.Spec.Selector.MatchLabels
+}
+
+func (r *ClusterReconciler) openSearchUpgradeInProgress() bool {
+	return r.instance.Status.Version != "" && r.instance.Status.Version != r.instance.Spec.General.Version
 }
 
 func (r *ClusterReconciler) deleteSTSWithOrphan(existing *appsv1.StatefulSet) error {
@@ -638,44 +826,93 @@ func (r *ClusterReconciler) updateOrphanedPodLabels(oldSTS *appsv1.StatefulSet, 
 	return nil
 }
 
-// UpdateClusterStatus updates the cluster health and number of available nodes in the CR status
-func (r *ClusterReconciler) UpdateClusterStatus() error {
-	health, healthResponse := util.GetClusterHealth(r.client, r.ctx, r.instance, r.logger)
-	availableNodes := util.GetAvailableOpenSearchNodes(r.client, r.ctx, r.instance, r.logger)
-
-	helpers.UpdateClusterInfo(r.instance, health, healthResponse)
-
-	return r.client.UpdateOpenSearchClusterStatus(client.ObjectKeyFromObject(r.instance), func(instance *opensearchv1.OpenSearchCluster) {
-		instance.Status.Health = health
-		instance.Status.AvailableNodes = availableNodes
-	})
-}
-
-// reconcileBootstrapPod handles bootstrap pod reconciliation with recreation for any changes
+// reconcileBootstrapPod creates the bootstrap pod if it is missing and recreates
+// it only when the operator's last-applied spec has changed. Live spec drift from
+// admission controllers (LimitRange, mutating webhooks) is ignored so the pod is
+// not deleted in a loop. See https://github.com/opensearch-project/opensearch-k8s-operator/issues/1364
 func (r *ClusterReconciler) reconcileBootstrapPod(desiredPod *corev1.Pod) (*ctrl.Result, error) {
-	// Check if bootstrap pod exists
 	existingPod, err := r.client.GetPod(desiredPod.Name, desiredPod.Namespace)
 	if err != nil && !k8serrors.IsNotFound(err) {
 		return &ctrl.Result{}, err
 	}
 
 	if k8serrors.IsNotFound(err) {
-		// Pod doesn't exist, create it
 		r.logger.Info("Creating bootstrap pod", "pod", desiredPod.Name)
 		return r.client.ReconcileResource(desiredPod, reconciler.StateCreated)
 	}
 
-	updatePod := desiredPod.DeepCopy()
-	if _, err := r.client.ReconcileResource(updatePod, reconciler.StatePresent); err != nil {
-		if isImmutablePodUpdateErr(err) {
-			r.logger.Info("Bootstrap pod update touched immutable fields, recreating pod", "pod", desiredPod.Name)
-			return r.recreateBootstrapPod(&existingPod, desiredPod)
-		}
-		r.logger.Error(err, "Failed to update bootstrap pod", "pod", desiredPod.Name)
+	if existingPod.DeletionTimestamp != nil {
+		return &ctrl.Result{Requeue: true, RequeueAfter: 2 * time.Second}, nil
+	}
+
+	if !util.BootstrapPodNeedsRecreation(&existingPod, desiredPod) {
+		return &ctrl.Result{}, nil
+	}
+
+	r.logger.Info("Bootstrap pod spec changed, recreating pod", "pod", desiredPod.Name)
+	return r.recreateBootstrapPod(&existingPod, desiredPod)
+}
+
+// removeBootstrapPod excludes the bootstrap node from the voting configuration before
+// deleting it, so that a 1-master (or even-count) pool does not lose quorum when the
+// bootstrap voter that formed the cluster is removed.
+//
+// Client/POST failures return RequeueAfter without an error so ClusterReconciler
+// does not fail the whole reconcile chain (scaler/upgrade/restart still run). The
+// bootstrap pod is left in place until the exclusion succeeds.
+func (r *ClusterReconciler) removeBootstrapPod(bootstrapPod *corev1.Pod) (*ctrl.Result, error) {
+	_, err := r.client.GetPod(bootstrapPod.Name, bootstrapPod.Namespace)
+	if k8serrors.IsNotFound(err) {
+		return &ctrl.Result{}, nil
+	}
+	if err != nil {
 		return &ctrl.Result{}, err
 	}
 
-	return &ctrl.Result{}, nil
+	clusterClient, err := util.CreateClientForCluster(r.client, r.ctx, r.instance, r.osClientTransport)
+	if err != nil {
+		r.logger.Error(err, "Failed to create OpenSearch client before bootstrap removal; will retry")
+		r.warnBootstrapExclusionFailed(bootstrapPod.Name, err)
+		return &ctrl.Result{RequeueAfter: 10 * time.Second}, nil
+	}
+
+	nodeName := builders.BootstrapPodName(r.instance)
+	if err := services.AddVotingConfigExclusion(clusterClient, r.logger, nodeName); err != nil {
+		r.logger.Error(err, "Failed to add voting config exclusion for bootstrap pod; will retry", "pod", nodeName)
+		r.warnBootstrapExclusionFailed(nodeName, err)
+		return &ctrl.Result{RequeueAfter: 10 * time.Second}, nil
+	}
+
+	result, err := r.client.ReconcileResource(bootstrapPod, reconciler.StateAbsent)
+	if err != nil {
+		return result, err
+	}
+
+	// The pod is normally still terminating here, so a waiting clear would sit on
+	// OpenSearch's 30s wait_for_removal deadline. Clear only once the node has
+	// left; otherwise the scaler's voting-config exclusion sweep clears it on a
+	// later pass. Never clear without wait here: that can re-admit a still-alive
+	// voter. Failures do not fail the reconciler chain.
+	cleared, clearErr := services.ClearVotingConfigExclusionsIfNodeGone(clusterClient, r.logger, nodeName)
+	if clearErr != nil {
+		r.logger.Error(clearErr, "Failed to clear voting config exclusions after bootstrap removal; the scaler sweep retries", "pod", nodeName)
+	} else if !cleared {
+		r.logger.Info("Bootstrap node still leaving; its voting config exclusion is cleared by the scaler sweep", "pod", nodeName)
+	}
+
+	r.logger.Info("Removed bootstrap pod after voting config exclusion", "pod", nodeName)
+	return result, nil
+}
+
+// warnBootstrapExclusionFailed surfaces a held bootstrap pod on the cluster, since
+// the retry is otherwise only visible in the operator log.
+func (r *ClusterReconciler) warnBootstrapExclusionFailed(podName string, err error) {
+	if r.recorder == nil {
+		return
+	}
+	annotations := map[string]string{"cluster-name": r.instance.GetName()}
+	r.recorder.AnnotatedEventf(r.instance, annotations, "Warning", "BootstrapExclusionFailed",
+		"Keeping bootstrap pod %s until it is excluded from the voting configuration, retrying in 10s: %v", podName, err)
 }
 
 func (r *ClusterReconciler) recreateBootstrapPod(existingPod *corev1.Pod, desiredPod *corev1.Pod) (*ctrl.Result, error) {
@@ -690,16 +927,4 @@ func (r *ClusterReconciler) recreateBootstrapPod(existingPod *corev1.Pod, desire
 
 	r.logger.Info("Creating new bootstrap pod with updated spec", "pod", desiredPod.Name)
 	return r.client.ReconcileResource(desiredPod, reconciler.StateCreated)
-}
-
-func isImmutablePodUpdateErr(err error) bool {
-	if err == nil {
-		return false
-	}
-	if statusErr, ok := err.(*k8serrors.StatusError); ok {
-		if statusErr.ErrStatus.Reason == metav1.StatusReasonInvalid && strings.Contains(statusErr.ErrStatus.Message, "pod updates may not change") {
-			return true
-		}
-	}
-	return strings.Contains(err.Error(), "pod updates may not change")
 }
