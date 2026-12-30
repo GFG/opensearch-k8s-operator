@@ -1,0 +1,18 @@
+[extend]
+useDefault = true
+
+# Sample values in the documentation. Every pattern matches one known string, so
+# a real credential in the same files is still reported.
+[[allowlists]]
+description = "Sample credentials in the documentation"
+targetRules = ["curl-auth-user", "generic-api-key", "private-key"]
+condition = "AND"
+paths = ['''(^|/)docs/.+\.md$''']
+regexes = [
+  '''^admin:admin$''',
+  '''^"admin:\$\(kubectl get secret my-first-cluster-admin-password ''',
+  # base64 of the sample password that the guide shows in plain text
+  '''^QWRtMW4tU2VjdXJlLVBhc3N3MHJkIQ==$''',
+  # prose that names the two PEM headers on one line
+  '''^-----BEGIN PRIVATE KEY-----`[^\n]*-----BEGIN RSA PRIVATE KEY-----$''',
+]
